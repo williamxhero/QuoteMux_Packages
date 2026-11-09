@@ -87,6 +87,12 @@ def _scope(exchanges: tuple[str, ...]) -> tuple[str, ...]:
     return exchanges
 
 
+def _partition_definitions(exchanges: tuple[str, ...]) -> list[_Partition]:
+    return [_Partition(exchange, status, board)
+            for exchange in exchanges for status in ("L", "P", "D")
+            for board in (("1", "8") if exchange == "SHSE" else ("",))]
+
+
 def capture_stock_authority(exchanges: tuple[str, ...], *, limits: CaptureLimits = CaptureLimits(),
                             output_dir: Path | None = None, transport: HttpTransport | None = None) -> ExchangeAuthorityCapture:
     """Observe all L/P/D pages in an explicit supported scope, or fail the batch.
@@ -201,9 +207,7 @@ def _capture(exchanges: tuple[str, ...], limits: CaptureLimits, output_dir: Path
              transport: HttpTransport | None) -> ExchangeAuthorityCapture:
     attempt = _Attempt(limits, output_dir, transport)
     try:
-        definitions = [_Partition(exchange, status, board)
-                       for exchange in exchanges for status in ("L", "P", "D")
-                       for board in (("1", "8") if exchange == "SHSE" else ("",))]
+        definitions = _partition_definitions(exchanges)
         captured = [_capture_partition(attempt, definition) for definition in definitions]
         # Recheck every selected first page after all partitions, not merely before
         # later partitions can change. This still is not an atomic source snapshot.
