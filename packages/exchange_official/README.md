@@ -80,3 +80,11 @@ attempt is never represented as a complete capture. `ExchangeCaptureError`
 preserves its cause and all obtained page receipts; transport failures before a
 response have no invented receipt. Oversized custom responses remain attached
 to the failure but are not written beyond the configured artifact byte budget.
+
+`replay_stock_authority(manifest_path, expected_capture_sha256=...)` verifies a
+retained direct capture offline. Supply the native hash from the trusted capture
+receipt. Replay checks serial request timing, page order and hashes, re-parses
+the raw bodies with the capture's validators, and reconstructs the normalized
+items and exclusion ledger. A failed or injected-transport capture is ineligible
+for this replay. Replay performs no HTTP or database I/O and does not establish a
+trading-day cutoff or expand the supported markets.
