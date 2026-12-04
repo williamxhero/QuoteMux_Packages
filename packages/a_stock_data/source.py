@@ -12,7 +12,7 @@ import zipfile
 from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import zlib
 
@@ -80,6 +80,33 @@ def _normalize_date(value: str | date | datetime) -> str:
     raise ValueError(f"invalid trade date: {value!r}")
 
 
+def _market_records(cod: bytes, md1: bytes, market: str) -> Iterator[tuple[str, bytes, bytes]]:
+    if len(cod) % 150 or len(md1) % 512:
+        raise RuntimeError(f"{market} file is not aligned to its record size")
+    if len(cod) // 150 != len(md1) // 512:
+        raise RuntimeError(f"{market} code/quote record counts differ")
+    codes, seqs = set(), set()
+    for offset in range(0, len(cod), 150):
+        record = cod[offset : offset + 150]
+        try:
+            code = record[:6].rstrip(b"\x00 ").decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(f"{market} code is not ASCII") from exc
+        if not re.fullmatch(r"[0-9]{6}", code):
+            raise RuntimeError(f"{market} invalid code {code!r}")
+        seq = struct.unpack("<H", record[32:34])[0]
+        if code in codes or seq in seqs:
+            raise RuntimeError(f"{market} duplicate code or quote sequence")
+        codes.add(code)
+        seqs.add(seq)
+        if not _stock_market(market, code):
+            continue
+        block = md1[seq * 512 : (seq + 1) * 512]
+        if len(block) != 512:
+            raise RuntimeError(f"{market}{code} quote block out of range")
+        yield code, record, block
+
+
 def _parse_package(content: bytes, ymd: str) -> list[dict[str, Any]]:
     """Parse TDX .cod/.md1 pairs without relying on a TDX client."""
     rows: list[dict[str, Any]] = []
@@ -92,29 +119,8 @@ def _parse_package(content: bytes, ymd: str) -> list[dict[str, Any]]:
             if cod_name not in names or md1_name not in names:
                 raise RuntimeError(f"package missing {cod_name}/{md1_name}")
             cod, md1 = archive.read(cod_name), archive.read(md1_name)
-            if len(cod) % 150 or len(md1) % 512:
-                raise RuntimeError(f"{market} file is not aligned to its record size")
-            if len(cod) // 150 != len(md1) // 512:
-                raise RuntimeError(f"{market} code/quote record counts differ")
-            before, codes, seqs = len(rows), set(), set()
-            for offset in range(0, len(cod), 150):
-                record = cod[offset : offset + 150]
-                try:
-                    code = record[:6].rstrip(b"\x00 ").decode("ascii")
-                except UnicodeDecodeError as exc:
-                    raise RuntimeError(f"{market} code is not ASCII") from exc
-                if not re.fullmatch(r"[0-9]{6}", code):
-                    raise RuntimeError(f"{market} invalid code {code!r}")
-                seq = struct.unpack("<H", record[32:34])[0]
-                if code in codes or seq in seqs:
-                    raise RuntimeError(f"{market} duplicate code or quote sequence")
-                codes.add(code)
-                seqs.add(seq)
-                if not _stock_market(market, code):
-                    continue
-                block = md1[seq * 512 : (seq + 1) * 512]
-                if len(block) != 512:
-                    raise RuntimeError(f"{market}{code} quote block out of range")
+            before = len(rows)
+            for code, record, block in _market_records(cod, md1, market):
                 prev_close, open_, high, low, close = struct.unpack("<5d", block[4:44])
                 volume = struct.unpack("<Q", block[56:64])[0]
                 amount = struct.unpack("<d", block[72:80])[0]
