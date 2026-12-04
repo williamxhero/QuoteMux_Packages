@@ -17,6 +17,7 @@ from .http import get_response
 _HOST = "www.bseinfo.net"
 _TABLE_URL = f"https://{_HOST}/service/code_mapping.html"
 _COLUMNS = ("序号", "证券简称", "上市日期", "旧代码", "新代码")
+_LISTING_DATE_FOOTNOTE = "原精选层的挂牌日期"
 # BSE notices 2025-13, 2025-19 and 2025-46 identify the six pilot
 # securities and the dates of the two fixed cohorts. The table's date
 # column records listing or selected-tier admission, not the code switch.
@@ -36,6 +37,7 @@ class _Table:
     row: list[str] | None = None
     cell: list[str] | None = None
     cell_tag: str = ""
+    full_width_cells: int = 0
     malformed: bool = False
 
 
@@ -57,8 +59,16 @@ class _Tables(HTMLParser):
         if tag == "tr":
             table.malformed |= table.row is not None or table.cell is not None
             table.row = []
+            table.full_width_cells = 0
         elif tag in {"td", "th"}:
             table.malformed |= table.row is None or table.cell is not None
+            spans = [(name, value) for name, value in attrs if name in {"colspan", "rowspan"}]
+            table.malformed |= len({name for name, _ in spans}) != len(spans)
+            for name, value in spans:
+                if name == "colspan" and value == str(len(_COLUMNS)):
+                    table.full_width_cells += 1
+                elif value != "1":
+                    table.malformed = True
             table.cell = []
             table.cell_tag = tag
 
@@ -80,6 +90,11 @@ class _Tables(HTMLParser):
             if table.row is None or table.cell is not None:
                 table.malformed = True
                 return
+            if table.full_width_cells:
+                table.malformed |= (
+                    table.full_width_cells != 1 or len(table.row) != 1
+                    or _LISTING_DATE_FOOTNOTE not in table.row[0]
+                )
             table.rows.append(tuple(table.row))
             table.row = None
         elif tag == "table":
@@ -99,7 +114,7 @@ def _parse_mappings(data: bytes) -> list[BSECodeMappingItem]:
         raise ExchangeCaptureError("schema_error", "BSE code mapping table is missing, ambiguous or malformed")
     table = matching_tables[0]
     rows = table.rows[1:]
-    if rows and len(rows[-1]) == 1 and "原精选层的挂牌日期" in rows[-1][0]:
+    if rows and len(rows[-1]) == 1 and _LISTING_DATE_FOOTNOTE in rows[-1][0]:
         rows = rows[:-1]
     pairs: list[tuple[str, str]] = []
     items: list[BSECodeMappingItem] = []
