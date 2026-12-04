@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import date, datetime
+from hashlib import sha256
 from io import BytesIO
 import math
 from struct import unpack_from
@@ -27,6 +28,10 @@ class TdxPriceBand(TypedDict):
     band_status: Literal["limited", "no_limit"]
     limit_up: float | None
     limit_down: float | None
+
+
+class TdxPriceBandObservation(TdxPriceBand):
+    source_evidence_sha256: str
 
 
 def _parse_price_band(block: bytes, market: str, code: str, day: str) -> TdxPriceBand:
@@ -77,18 +82,20 @@ def _requested_markets(markets_by_code: Mapping[str, str]) -> dict[str, set[str]
 
 def get_stock_price_band_snapshot(
     trade_date: str | date | datetime, markets_by_code: Mapping[str, str],
-) -> list[TdxPriceBand]:
+) -> list[TdxPriceBandObservation]:
     """Return decoded bands for every requested A-share in the post-close archive.
 
     Use a target-date A-share membership with markets sh, sz or bj. The archive
     can include placeholders for future issues and quotes for other products.
     An unrecognized or missing requested row makes the snapshot incomplete.
+    Each row carries the SHA-256 of the same source archive used for decoding.
     """
     day = _normalize_date(trade_date)
     requested = _requested_markets(markets_by_code)
     ymd = day.replace("-", "")
     _, content = _cached_package(ymd)
-    output: list[TdxPriceBand] = []
+    digest = sha256(content).hexdigest()
+    output: list[TdxPriceBandObservation] = []
     with ZipFile(BytesIO(content)) as archive:
         for market, codes in sorted(requested.items()):
             cod_name, quote_name = f"{market}{ymd[2:]}.cod", f"{market}{ymd[2:]}.md1"
@@ -98,7 +105,10 @@ def get_stock_price_band_snapshot(
             records = _market_records(archive.read(cod_name), archive.read(quote_name), market)
             for code, _, block in records:
                 if code in codes:
-                    output.append(_parse_price_band(block, market, code, day))
+                    output.append({
+                        **_parse_price_band(block, market, code, day),
+                        "source_evidence_sha256": digest,
+                    })
                     found.add(code)
             if missing := codes - found:
                 raise RuntimeError(f"Incomplete TDX price-band snapshot: {day} {market} missing={sorted(missing)[:10]}")
