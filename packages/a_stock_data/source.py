@@ -50,8 +50,8 @@ def normalize_stock_code(value: object) -> str:
 
 
 def _market_for_code(code: str) -> str | None:
-    # Beijing's 899 namespace contains indices, not A-share stock identities.
-    if code.startswith("899"):
+    # Beijing quote files also carry convertible/company bonds and indices.
+    if code.startswith(("81", "82", "899")):
         return None
     if code.startswith(("4", "8", "920")):
         return "bj"
