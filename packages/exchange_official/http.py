@@ -13,6 +13,9 @@ from urllib.parse import urlsplit
 from quotemux_packages.exchange_official.contracts import ExchangeCaptureError, HttpRequest, HttpResponse
 
 
+EQUITY_AUTHORITY_HOSTS = frozenset({"query.sse.com.cn", "www.szse.cn"})
+
+
 class _DeadlineReader:
     """Check the absolute deadline inside http.client's framing/header loops."""
 
@@ -183,8 +186,9 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
 
 
 def get_response(request: HttpRequest, *, connect_timeout: float, request_timeout: float,
-                 max_bytes: int, deadline_monotonic: float) -> HttpResponse:
-    """Compatibility entry point for the four-keyword transport contract."""
+                 max_bytes: int, deadline_monotonic: float,
+                 allowed_hosts: frozenset[str] = EQUITY_AUTHORITY_HOSTS) -> HttpResponse:
+    """Fetch HTTPS on a pinned host within the caller's absolute deadline."""
     started = monotonic()
     request_deadline = min(deadline_monotonic, started + request_timeout)
     connect_deadline = min(request_deadline, started + connect_timeout)
@@ -205,14 +209,15 @@ def get_response(request: HttpRequest, *, connect_timeout: float, request_timeou
         return started <= monotonic() < connect_deadline
 
     return _get_response(request, max_bytes=max_bytes, remaining=remaining, connect_remaining=connect_remaining,
-                         dns_allowed=dns_allowed)
+                         dns_allowed=dns_allowed, allowed_hosts=allowed_hosts)
 
 
 def _get_response(request: HttpRequest, *, max_bytes: int, remaining: Callable[[], float],
-                  connect_remaining: Callable[[], float], dns_allowed: Callable[[], bool]) -> HttpResponse:
+                  connect_remaining: Callable[[], float], dns_allowed: Callable[[], bool],
+                  allowed_hosts: frozenset[str] = EQUITY_AUTHORITY_HOSTS) -> HttpResponse:
     connect_remaining()
     target = urlsplit(request.url)
-    if target.scheme != "https" or target.hostname not in {"query.sse.com.cn", "www.szse.cn"} or target.port is not None:
+    if target.scheme != "https" or target.hostname not in allowed_hosts or target.port is not None:
         raise ExchangeCaptureError("contract_error", "only the pinned official HTTPS hosts are supported")
     connection = _DeadlineHTTPSConnection(target.hostname, remaining, connect_remaining, dns_allowed)
     response = None

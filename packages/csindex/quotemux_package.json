@@ -1,0 +1,25 @@
+{
+  "package_id": "csindex",
+  "version": "0.1.0",
+  "source_name": "csindex",
+  "display_name": "China Securities Index",
+  "description": "Official daily performance of the CSI All Share Index.",
+  "capabilities": [
+    {
+      "capability_id": "indexes.quotes.daily",
+      "support_level": "native",
+      "handler_name": "get_index_quotes",
+      "mergeable": true,
+      "notes": "CSI All Share 000985 only. Volume is shares; amount uses the publisher's 100-million-yuan precision."
+    }
+  ],
+  "capability_tags": ["provider", "http", "indexes"],
+  "config_schema": [],
+  "secret_fields": [],
+  "supports_multi_instance": false,
+  "handler_targets": {
+    "get_index_quotes": "quotemux_packages.csindex.source:get_index_quotes"
+  },
+  "origin": "builtin",
+  "package_root": ""
+}
