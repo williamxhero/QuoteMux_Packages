@@ -20,6 +20,9 @@ from platform_models import StockQuoteItem
 
 TDX_PACKAGE_URL = "https://www.tdx.com.cn/products/data/data/g4day/{ymd}.zip"
 TDX_BJ_FIRST_DAY = "20220506"
+# The 2022 Beijing archives start with 87 priced rows and first reach 150 on December 21.
+TDX_BJ_150_ROWS_FIRST_DAY = "20221221"
+TDX_BJ_EARLY_MIN_STOCK_ROWS = 87
 TDX_MIN_STOCK_ROWS = {"sh": 1800, "sz": 2400, "bj": 150}
 # Backward-compatible test/config name retained after clarifying the contract.
 TDX_MIN_PRICED = TDX_MIN_STOCK_ROWS
@@ -145,7 +148,10 @@ def _parse_package(content: bytes, ymd: str) -> list[dict[str, Any]]:
                     "high": round(high, 4), "low": round(low, 4), "close": round(close, 4),
                     "volume": int(volume), "amount": round(amount, 2),
                 })
-            if len(rows) - before < TDX_MIN_STOCK_ROWS[market]:
+            minimum = TDX_MIN_STOCK_ROWS[market]
+            if market == "bj" and TDX_BJ_FIRST_DAY <= ymd < TDX_BJ_150_ROWS_FIRST_DAY:
+                minimum = min(minimum, TDX_BJ_EARLY_MIN_STOCK_ROWS)
+            if len(rows) - before < minimum:
                 raise RuntimeError(f"{market} has too few priced stock rows: {len(rows) - before}")
     return rows
 
