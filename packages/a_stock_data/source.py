@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import math
 import os
@@ -110,7 +111,9 @@ def _market_records(cod: bytes, md1: bytes, market: str) -> Iterator[tuple[str, 
         yield code, record, block
 
 
-def _parse_package(content: bytes, ymd: str) -> list[dict[str, Any]]:
+def _parse_package(
+    content: bytes, ymd: str, *, no_trade: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Parse TDX .cod/.md1 pairs without relying on a TDX client."""
     rows: list[dict[str, Any]] = []
     with zipfile.ZipFile(io.BytesIO(content)) as archive:
@@ -130,6 +133,8 @@ def _parse_package(content: bytes, ymd: str) -> list[dict[str, Any]]:
                 if not all(math.isfinite(v) for v in (prev_close, open_, high, low, close, amount)):
                     raise RuntimeError(f"{market}{code} contains a non-finite value")
                 if open_ == high == low == 0 and volume == 0 and amount == 0 and close in (0, prev_close):
+                    if no_trade is not None:
+                        no_trade.append({"market": market, "code": code, "volume": volume, "amount": amount})
                     continue
                 if min(prev_close, open_, high, low, close) <= 0:
                     raise RuntimeError(f"{market}{code} contains invalid zero/negative OHLC values")
@@ -233,6 +238,15 @@ def get_stock_daily_snapshot_full(trade_date: str | date | datetime) -> list[Sto
     except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
         raise RuntimeError(f"invalid TDX ZIP {url}: {type(exc).__name__}") from exc
     return _to_items(rows, "none")
+
+
+def get_stock_daily_no_trade_placeholders(trade_date: str) -> dict[str, Any]:
+    """Expose explicit zero-trade records from a validated, exact-date archive."""
+    ymd = _normalize_date(trade_date).replace("-", "")
+    url, content = _cached_package(ymd)
+    rows: list[dict[str, Any]] = []
+    _parse_package(content, ymd, no_trade=rows)
+    return {"source_url": url, "archive_sha256": hashlib.sha256(content).hexdigest(), "rows": rows}
 
 
 def _to_items(rows: list[dict[str, Any]], adjust: str = "none") -> list[StockQuoteItem]:
