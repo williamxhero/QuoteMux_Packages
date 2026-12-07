@@ -69,7 +69,7 @@ def make_instance(package_id: str, instance_id: str):
 
 
 class DerivedMoneyFlowProfileTests(unittest.TestCase):
-    def test_disabled_tushare_skips_import_and_returns_empty_frame(self):
+    def test_disabled_tushare_skips_import_and_uses_quotemux_fallback(self):
         settings = FakeSettings(())
         stock_calls = []
         quote_mux = make_quote_mux(stock_calls)
