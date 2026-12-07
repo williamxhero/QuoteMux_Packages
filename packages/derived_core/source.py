@@ -1308,12 +1308,15 @@ def _selected_tushare_money_flow_instance():
 
 
 def _tushare_daily_stock_money_flow(date_value: str, member_codes: set[str]) -> pd.DataFrame:
-    source_instance = _selected_tushare_money_flow_instance()
-    if member_codes == set() or source_instance is None:
+    if member_codes == set():
         return pd.DataFrame()
 
-    request_date = date_value.replace("-", "")
     try:
+        source_instance = _selected_tushare_money_flow_instance()
+        if source_instance is None:
+            return pd.DataFrame()
+
+        request_date = date_value.replace("-", "")
         from quotemux.infra.common import stock_code_to_ts
         from quotemux.source_packages.instance_context import use_source_instance
         from quotemux_packages.tushare.source import call_tushare_api, get_ts_pro
