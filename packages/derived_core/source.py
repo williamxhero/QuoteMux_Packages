@@ -1313,7 +1313,7 @@ def _tushare_daily_stock_money_flow(date_value: str, member_codes: set[str]) -> 
 
     try:
         source_instance = _selected_tushare_money_flow_instance()
-        if source_instance is None:
+        if source_instance is None or not source_instance.secret_values.get("api_key", "").strip():
             return pd.DataFrame()
 
         request_date = date_value.replace("-", "")
