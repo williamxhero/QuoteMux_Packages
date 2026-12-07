@@ -1291,24 +1291,38 @@ def _amount_yuan_to_yi(value: float | None) -> float | None:
     return float(value) / 100000000.0
 
 
-def _tushare_daily_stock_money_flow(date_value: str, member_codes: set[str]) -> pd.DataFrame:
-    from quotemux.infra.common import stock_code_to_ts
-    from quotemux.infra.provider_config import get_provider_api_key
-    from quotemux.infra.tushare.rate_limit import call_tushare_api
+def _selected_tushare_money_flow_instance():
+    """Return Tushare only when selected first by the active batch-flow policy."""
+    from quotemux.settings import QuoteMuxSettings
 
-    if member_codes == set():
+    instances = QuoteMuxSettings().get_contract_source_instances(
+        "stocks.indicators.money_flow.batch",
+        ("tushare", "akshare"),
+    )
+    if not instances:
+        return None
+    selected = instances[0]
+    if selected.package_id != "tushare" or not selected.enabled:
+        return None
+    return selected
+
+
+def _tushare_daily_stock_money_flow(date_value: str, member_codes: set[str]) -> pd.DataFrame:
+    source_instance = _selected_tushare_money_flow_instance()
+    if member_codes == set() or source_instance is None:
         return pd.DataFrame()
-    try:
-        import tushare as ts
-    except Exception:
-        return pd.DataFrame()
-    api_key = get_provider_api_key()
-    if api_key == "":
-        return pd.DataFrame()
-    pro = ts.pro_api(api_key)
+
     request_date = date_value.replace("-", "")
     try:
-        frame = call_tushare_api("moneyflow", pro.moneyflow, trade_date=request_date)
+        from quotemux.infra.common import stock_code_to_ts
+        from quotemux.source_packages.instance_context import use_source_instance
+        from quotemux_packages.tushare.source import call_tushare_api, get_ts_pro
+
+        with use_source_instance(source_instance):
+            pro = get_ts_pro()
+            if pro is None:
+                return pd.DataFrame()
+            frame = call_tushare_api("moneyflow", pro.moneyflow, trade_date=request_date)
     except Exception:
         return pd.DataFrame()
     if frame is None or frame.empty:
