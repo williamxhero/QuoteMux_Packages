@@ -11,6 +11,7 @@ import pandas as pd
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_date_range, filter_frame_by_datetime_range, latest_n_rows, merge_cache_frame, plan_missing_ranges, read_cache_frame, write_cache_frame
 from quotemux.infra.config import DATE_FORMAT
 from quotemux.infra.provider_config import get_provider_api_key, get_provider_config_value
+from quotemux.source_packages.instance_context import current_config_value, current_secret_value
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES, intraday_quote_cache_needs_refresh
 from platform_models import AdjFactorItem, BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, BSECodeMappingItem, ExpressItem, ForecastItem, IndexCatalogItem, IndexMemberItem, IndexQuoteItem, MarketCapitalFlowItem, NameHistoryItem, ShareholderChangeItem, StockBasicInfo, StockFinancialStatementItem, StockMarginItem, StockMoneyFlowItem, StockQuoteItem, TechnicalFactorItem, TradingCalendarItem, TradingSessionItem
 from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts, stock_market_name
@@ -80,9 +81,9 @@ _PRO_BAR_TOKEN_LOCK = threading.Lock()
 DEFAULT_TUSHARE_REQUEST_TIMEOUT_SECONDS = 10.0
 
 
-def _tushare_request_timeout_seconds() -> float:
+def _tushare_request_timeout_seconds(config_value: str) -> float:
     try:
-        value = float(get_provider_config_value("timeout_seconds"))
+        value = float(config_value)
     except ValueError:
         return DEFAULT_TUSHARE_REQUEST_TIMEOUT_SECONDS
     if not math.isfinite(value) or value < 1.0:
@@ -95,11 +96,14 @@ def _build_ts_pro(api_key: str, timeout_seconds: float):
     return ts.pro_api(api_key, timeout=timeout_seconds)
 
 
-def get_ts_pro():
-    api_key = get_provider_api_key()
+def get_ts_pro(*, instance_only: bool = False):
+    """Build the client, optionally using only the bound instance's settings."""
+    api_key = current_secret_value("api_key").strip() if instance_only else get_provider_api_key()
     if ts is None or api_key == "":
         return None
-    return _build_ts_pro(api_key, _tushare_request_timeout_seconds())
+    get_config_value = current_config_value if instance_only else get_provider_config_value
+    timeout_seconds = _tushare_request_timeout_seconds(get_config_value("timeout_seconds"))
+    return _build_ts_pro(api_key, timeout_seconds)
 
 
 def _normalize_index_market(market: str) -> str:

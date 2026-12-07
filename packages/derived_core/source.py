@@ -1313,7 +1313,7 @@ def _tushare_daily_stock_money_flow(date_value: str, member_codes: set[str]) -> 
 
     try:
         source_instance = _selected_tushare_money_flow_instance()
-        if source_instance is None or not source_instance.secret_values.get("api_key", "").strip():
+        if source_instance is None:
             return pd.DataFrame()
 
         request_date = date_value.replace("-", "")
@@ -1322,7 +1322,7 @@ def _tushare_daily_stock_money_flow(date_value: str, member_codes: set[str]) -> 
         from quotemux_packages.tushare.source import call_tushare_api, get_ts_pro
 
         with use_source_instance(source_instance):
-            pro = get_ts_pro()
+            pro = get_ts_pro(instance_only=True)
             if pro is None:
                 return pd.DataFrame()
             frame = call_tushare_api("moneyflow", pro.moneyflow, trade_date=request_date)
