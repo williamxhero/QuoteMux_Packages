@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from time import monotonic, perf_counter, sleep
+from typing import Protocol
 from uuid import uuid4
 
 from quotemux_packages.exchange_official.contracts import (
@@ -77,6 +78,13 @@ class _CapturedPartition:
     states: dict[str, str]
     receipts: list[PageReceipt]
     rejected_rows: list[RejectedRow]
+
+
+class _PageSource(Protocol):
+    limits: CaptureLimits
+    receipts: list[PageReceipt]
+
+    def fetch(self, partition: _Partition, page: int, purpose: str = "page") -> _Page: ...
 
 
 def _scope(exchanges: tuple[str, ...]) -> tuple[str, ...]:
@@ -280,23 +288,8 @@ def _capture(exchanges: tuple[str, ...], limits: CaptureLimits, output_dir: Path
              transport: HttpTransport | None) -> ExchangeAuthorityCapture:
     attempt = _Attempt(limits, output_dir, transport)
     try:
-        definitions = [_Partition(exchange, status, board)
-                       for exchange in exchanges for status in ("L", "P", "D")
-                       for board in (("1", "8") if exchange == "SHSE" else ("",))]
-        captured = [_capture_partition(attempt, definition) for definition in definitions]
-        # Recheck every selected first page after all partitions, not merely before
-        # later partitions can change. This still is not an atomic source snapshot.
-        for current in captured:
-            verified = attempt.fetch(current.definition, 1, "verification")
-            current.receipts.append(attempt.receipts[-1])
-            if verified.selected_sha256 != current.first_page.selected_sha256:
-                raise ExchangeCaptureError("coherence_error", f"first page changed during observation: {current.definition.key}")
-        items, overlaps = _combine(captured, exchanges)
-        partitions = tuple(PartitionReceipt(current.definition.key, current.definition.exchange,
-                                             current.definition.status, current.definition.board,
-                                             len(current.rows) + len(current.rejected_rows), tuple(current.receipts),
-                                             canonical_sha256([item.to_payload() for item in current.rows]), tuple(current.rejected_rows))
-                           for current in captured)
+        captured = _collect_partitions(attempt, exchanges)
+        partitions, items, overlaps = _normalize_partitions(captured, exchanges)
         attempt.remaining()
         completed_at = attempt._utc_now().isoformat()
         attempt.remaining()
@@ -340,7 +333,37 @@ def _capture(exchanges: tuple[str, ...], limits: CaptureLimits, output_dir: Path
         raise error from exc
 
 
-def _capture_partition(attempt: _Attempt, definition: _Partition) -> _CapturedPartition:
+def _collect_partitions(attempt: _PageSource, exchanges: tuple[str, ...]) -> list[_CapturedPartition]:
+    definitions = [_Partition(exchange, status, board)
+                   for exchange in exchanges for status in ("L", "P", "D")
+                   for board in (("1", "8") if exchange == "SHSE" else ("",))]
+    captured = [_capture_partition(attempt, definition) for definition in definitions]
+    # Recheck each first page after all partitions have been observed.
+    for current in captured:
+        verified = attempt.fetch(current.definition, 1, "verification")
+        current.receipts.append(attempt.receipts[-1])
+        if verified.selected_sha256 != current.first_page.selected_sha256:
+            raise ExchangeCaptureError("coherence_error", f"first page changed during observation: {current.definition.key}")
+    return captured
+
+
+def _normalize_partitions(
+    captured: list[_CapturedPartition], exchanges: tuple[str, ...],
+) -> tuple[tuple[PartitionReceipt, ...], tuple[NormalizedAuthorityItem, ...], tuple[tuple[str, str], ...]]:
+    items, overlaps = _combine(captured, exchanges)
+    partitions = tuple(
+        PartitionReceipt(
+            current.definition.key, current.definition.exchange, current.definition.status,
+            current.definition.board, len(current.rows) + len(current.rejected_rows),
+            tuple(current.receipts), canonical_sha256([item.to_payload() for item in current.rows]),
+            tuple(current.rejected_rows),
+        )
+        for current in captured
+    )
+    return partitions, items, overlaps
+
+
+def _capture_partition(attempt: _PageSource, definition: _Partition) -> _CapturedPartition:
     first = attempt.fetch(definition, 1)
     if first.pagination.page_count > attempt.limits.max_pages_per_partition:
         raise ExchangeCaptureError("limit_error", f"partition page count exceeds limit: {definition.key}")

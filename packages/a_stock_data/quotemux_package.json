@@ -18,6 +18,13 @@
       "handler_name": "get_stock_daily_snapshot_full",
       "mergeable": true,
       "notes": "Exact-date full-market SSE/SZSE/BSE TDX unadjusted post-close package; volume is shares and amount is yuan."
+    },
+    {
+      "capability_id": "stocks.indicators.price_band_snapshot",
+      "support_level": "native",
+      "handler_name": "get_stock_price_band_snapshot",
+      "mergeable": false,
+      "notes": "Exact-date post-close price bands for a supplied A-share membership. Recognized no-limit records return null prices with explicit no_limit status."
     }
   ],
   "capability_tags": ["provider", "http", "binary-parser", "tdx"],
@@ -26,7 +33,8 @@
   "supports_multi_instance": true,
   "handler_targets": {
     "get_stock_quotes": "quotemux_packages.a_stock_data.source:get_stock_quotes",
-    "get_stock_daily_snapshot_full": "quotemux_packages.a_stock_data.source:get_stock_daily_snapshot_full"
+    "get_stock_daily_snapshot_full": "quotemux_packages.a_stock_data.source:get_stock_daily_snapshot_full",
+    "get_stock_price_band_snapshot": "quotemux_packages.a_stock_data.price_bands:get_stock_price_band_snapshot"
   },
   "origin": "builtin",
   "package_root": ""

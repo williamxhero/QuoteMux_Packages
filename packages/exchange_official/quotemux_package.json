@@ -3,13 +3,22 @@
   "version": "0.1.0",
   "source_name": "exchange_official",
   "display_name": "Official exchange lifecycle observations",
-  "description": "Direct explicitly scoped SHSE/SZSE L/P/D capture. BJSE and global scope fail closed. This provider-only phase does not advertise stocks.catalog or publish authority.",
-  "capabilities": [],
+  "description": "Direct explicitly scoped SHSE/SZSE L/P/D capture and the BSE's 2025 stock-code mappings. The provider publishes no stock catalog authority.",
+  "capabilities": [
+    {
+      "capability_id": "stocks.reference.bse_code_mappings",
+      "support_level": "native",
+      "handler_name": "get_bse_code_mappings",
+      "mergeable": false,
+      "notes": "Complete official 2025 BSE code switch cohorts. Effective dates come from the two switch notices."
+    }
+  ],
   "capability_tags": ["stocks", "official", "lifecycle"],
   "config_schema": [],
   "secret_fields": [],
   "supports_multi_instance": false,
   "handler_targets": {
-    "capture_stock_authority": "quotemux_packages.exchange_official:capture_stock_authority"
+    "capture_stock_authority": "quotemux_packages.exchange_official:capture_stock_authority",
+    "get_bse_code_mappings": "quotemux_packages.exchange_official.bse_code_mappings:get_bse_code_mappings"
   }
 }
