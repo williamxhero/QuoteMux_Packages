@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import math
 import os
@@ -12,7 +13,7 @@ import zipfile
 from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import zlib
 
@@ -20,6 +21,9 @@ from platform_models import StockQuoteItem
 
 TDX_PACKAGE_URL = "https://www.tdx.com.cn/products/data/data/g4day/{ymd}.zip"
 TDX_BJ_FIRST_DAY = "20220506"
+# The 2022 Beijing archives start with 87 priced rows and first reach 150 on December 21.
+TDX_BJ_150_ROWS_FIRST_DAY = "20221221"
+TDX_BJ_EARLY_MIN_STOCK_ROWS = 87
 TDX_MIN_STOCK_ROWS = {"sh": 1800, "sz": 2400, "bj": 150}
 # Backward-compatible test/config name retained after clarifying the contract.
 TDX_MIN_PRICED = TDX_MIN_STOCK_ROWS
@@ -50,8 +54,8 @@ def normalize_stock_code(value: object) -> str:
 
 
 def _market_for_code(code: str) -> str | None:
-    # Beijing's 899 namespace contains indices, not A-share stock identities.
-    if code.startswith("899"):
+    # Beijing quote files also carry convertible/company bonds and indices.
+    if code.startswith(("81", "82", "899")):
         return None
     if code.startswith(("4", "8", "920")):
         return "bj"
@@ -80,7 +84,36 @@ def _normalize_date(value: str | date | datetime) -> str:
     raise ValueError(f"invalid trade date: {value!r}")
 
 
-def _parse_package(content: bytes, ymd: str) -> list[dict[str, Any]]:
+def _market_records(cod: bytes, md1: bytes, market: str) -> Iterator[tuple[str, bytes, bytes]]:
+    if len(cod) % 150 or len(md1) % 512:
+        raise RuntimeError(f"{market} file is not aligned to its record size")
+    if len(cod) // 150 != len(md1) // 512:
+        raise RuntimeError(f"{market} code/quote record counts differ")
+    codes, seqs = set(), set()
+    for offset in range(0, len(cod), 150):
+        record = cod[offset : offset + 150]
+        try:
+            code = record[:6].rstrip(b"\x00 ").decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(f"{market} code is not ASCII") from exc
+        if not re.fullmatch(r"[0-9]{6}", code):
+            raise RuntimeError(f"{market} invalid code {code!r}")
+        seq = struct.unpack("<H", record[32:34])[0]
+        if code in codes or seq in seqs:
+            raise RuntimeError(f"{market} duplicate code or quote sequence")
+        codes.add(code)
+        seqs.add(seq)
+        if not _stock_market(market, code):
+            continue
+        block = md1[seq * 512 : (seq + 1) * 512]
+        if len(block) != 512:
+            raise RuntimeError(f"{market}{code} quote block out of range")
+        yield code, record, block
+
+
+def _parse_package(
+    content: bytes, ymd: str, *, no_trade: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Parse TDX .cod/.md1 pairs without relying on a TDX client."""
     rows: list[dict[str, Any]] = []
     with zipfile.ZipFile(io.BytesIO(content)) as archive:
@@ -92,35 +125,16 @@ def _parse_package(content: bytes, ymd: str) -> list[dict[str, Any]]:
             if cod_name not in names or md1_name not in names:
                 raise RuntimeError(f"package missing {cod_name}/{md1_name}")
             cod, md1 = archive.read(cod_name), archive.read(md1_name)
-            if len(cod) % 150 or len(md1) % 512:
-                raise RuntimeError(f"{market} file is not aligned to its record size")
-            if len(cod) // 150 != len(md1) // 512:
-                raise RuntimeError(f"{market} code/quote record counts differ")
-            before, codes, seqs = len(rows), set(), set()
-            for offset in range(0, len(cod), 150):
-                record = cod[offset : offset + 150]
-                try:
-                    code = record[:6].rstrip(b"\x00 ").decode("ascii")
-                except UnicodeDecodeError as exc:
-                    raise RuntimeError(f"{market} code is not ASCII") from exc
-                if not re.fullmatch(r"[0-9]{6}", code):
-                    raise RuntimeError(f"{market} invalid code {code!r}")
-                seq = struct.unpack("<H", record[32:34])[0]
-                if code in codes or seq in seqs:
-                    raise RuntimeError(f"{market} duplicate code or quote sequence")
-                codes.add(code)
-                seqs.add(seq)
-                if not _stock_market(market, code):
-                    continue
-                block = md1[seq * 512 : (seq + 1) * 512]
-                if len(block) != 512:
-                    raise RuntimeError(f"{market}{code} quote block out of range")
+            before = len(rows)
+            for code, record, block in _market_records(cod, md1, market):
                 prev_close, open_, high, low, close = struct.unpack("<5d", block[4:44])
                 volume = struct.unpack("<Q", block[56:64])[0]
                 amount = struct.unpack("<d", block[72:80])[0]
                 if not all(math.isfinite(v) for v in (prev_close, open_, high, low, close, amount)):
                     raise RuntimeError(f"{market}{code} contains a non-finite value")
                 if open_ == high == low == 0 and volume == 0 and amount == 0 and close in (0, prev_close):
+                    if no_trade is not None:
+                        no_trade.append({"market": market, "code": code, "volume": volume, "amount": amount})
                     continue
                 if min(prev_close, open_, high, low, close) <= 0:
                     raise RuntimeError(f"{market}{code} contains invalid zero/negative OHLC values")
@@ -139,7 +153,10 @@ def _parse_package(content: bytes, ymd: str) -> list[dict[str, Any]]:
                     "high": round(high, 4), "low": round(low, 4), "close": round(close, 4),
                     "volume": int(volume), "amount": round(amount, 2),
                 })
-            if len(rows) - before < TDX_MIN_STOCK_ROWS[market]:
+            minimum = TDX_MIN_STOCK_ROWS[market]
+            if market == "bj" and TDX_BJ_FIRST_DAY <= ymd < TDX_BJ_150_ROWS_FIRST_DAY:
+                minimum = min(minimum, TDX_BJ_EARLY_MIN_STOCK_ROWS)
+            if len(rows) - before < minimum:
                 raise RuntimeError(f"{market} has too few priced stock rows: {len(rows) - before}")
     return rows
 
@@ -221,6 +238,15 @@ def get_stock_daily_snapshot_full(trade_date: str | date | datetime) -> list[Sto
     except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
         raise RuntimeError(f"invalid TDX ZIP {url}: {type(exc).__name__}") from exc
     return _to_items(rows, "none")
+
+
+def get_stock_daily_no_trade_placeholders(trade_date: str) -> dict[str, Any]:
+    """Expose explicit zero-trade records from a validated, exact-date archive."""
+    ymd = _normalize_date(trade_date).replace("-", "")
+    url, content = _cached_package(ymd)
+    rows: list[dict[str, Any]] = []
+    _parse_package(content, ymd, no_trade=rows)
+    return {"source_url": url, "archive_sha256": hashlib.sha256(content).hexdigest(), "rows": rows}
 
 
 def _to_items(rows: list[dict[str, Any]], adjust: str = "none") -> list[StockQuoteItem]:

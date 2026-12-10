@@ -10,7 +10,7 @@ requires-python = ">=3.12"
 dependencies = []
 
 [tool.setuptools]
-packages = ["quotemux_packages", "quotemux_packages.a_stock_data", "quotemux_packages.akshare", "quotemux_packages.cninfo_evidence", "quotemux_packages.crawler_provider", "quotemux_packages.derived_core", "quotemux_packages.eastmoney_official", "quotemux_packages.efinance", "quotemux_packages.exchange_official", "quotemux_packages.free_stockdb", "quotemux_packages.mootdx", "quotemux_packages.opentdx", "quotemux_packages.shinny_edb", "quotemux_packages.shinny_tqsdk", "quotemux_packages.tushare", "quotemux_packages.user_pyramid_archive"]
+packages = ["quotemux_packages", "quotemux_packages.a_stock_data", "quotemux_packages.akshare", "quotemux_packages.cninfo_evidence", "quotemux_packages.crawler_provider", "quotemux_packages.csindex", "quotemux_packages.derived_core", "quotemux_packages.eastmoney_official", "quotemux_packages.efinance", "quotemux_packages.exchange_official", "quotemux_packages.free_stockdb", "quotemux_packages.mootdx", "quotemux_packages.opentdx", "quotemux_packages.shinny_edb", "quotemux_packages.shinny_tqsdk", "quotemux_packages.tushare", "quotemux_packages.user_pyramid_archive"]
 package-dir = {"quotemux_packages" = "packages"}
 
 [tool.setuptools.package-data]
@@ -19,6 +19,7 @@ quotemux_packages = ["py.typed"]
 "quotemux_packages.a_stock_data" = ["quotemux_package.json", "LICENSE", "NOTICE"]
 "quotemux_packages.cninfo_evidence" = ["quotemux_package.json"]
 "quotemux_packages.crawler_provider" = ["quotemux_package.json", "requirements.txt"]
+"quotemux_packages.csindex" = ["quotemux_package.json"]
 "quotemux_packages.derived_core" = ["quotemux_package.json", "requirements.txt"]
 "quotemux_packages.eastmoney_official" = ["quotemux_package.json"]
 "quotemux_packages.efinance" = ["quotemux_package.json", "requirements.txt"]
