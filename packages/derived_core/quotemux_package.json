@@ -10,91 +10,91 @@
       "support_level": "derived",
       "handler_name": "get_technical_factors",
       "mergeable": true,
-      "notes": "基于日线行情派生技术因子。"
+      "notes": "基于日线行情派生技术因子。股票范围限沪深。"
     },
     {
       "capability_id": "stocks.factors.strategy_window",
       "support_level": "derived",
       "handler_name": "get_strategy_factor_window",
       "mergeable": false,
-      "notes": "基于本地日线、估值、资金流和涨跌停事实表批量派生点时可见的全市场策略因子窗口。"
+      "notes": "基于本地日线、估值、资金流和涨跌停事实表批量派生点时可见的沪深 A 股策略因子窗口。"
     },
     {
       "capability_id": "stocks.ownership.shareholders.changes",
       "support_level": "derived",
       "handler_name": "get_shareholder_changes",
       "mergeable": true,
-      "notes": "基于股东户数序列差分派生。"
+      "notes": "基于股东户数序列差分派生。股票范围限沪深。"
     },
     {
       "capability_id": "stocks.signals.hl",
       "support_level": "derived",
       "handler_name": "get_hl_signal",
       "mergeable": true,
-      "notes": "基于 1 分钟行情派生每日最高最低先后信号。"
+      "notes": "基于 1 分钟行情派生每日最高最低先后信号。股票范围限沪深。"
     },
     {
       "capability_id": "stocks.signals.nine_turn",
       "support_level": "derived",
       "handler_name": "get_nine_turn",
       "mergeable": true,
-      "notes": "基于日线收盘价派生神奇九转 setup 信号。"
+      "notes": "基于日线收盘价派生神奇九转 setup 信号。股票范围限沪深。"
     },
     {
       "capability_id": "markets.calendar.trading.previous",
       "support_level": "derived",
       "handler_name": "get_previous_trading_days",
       "mergeable": true,
-      "notes": "基于交易日历派生上一批开市日。"
+      "notes": "基于交易日历派生上一批开市日。暂不含北交所。"
     },
     {
       "capability_id": "markets.calendar.trading.next",
       "support_level": "derived",
       "handler_name": "get_next_trading_days",
       "mergeable": true,
-      "notes": "基于交易日历派生下一批开市日。"
+      "notes": "基于交易日历派生下一批开市日。暂不含北交所。"
     },
     {
       "capability_id": "markets.calendar.trading.yearly",
       "support_level": "derived",
       "handler_name": "get_yearly_trading_calendar",
       "mergeable": true,
-      "notes": "基于交易日历派生年度范围日历。"
+      "notes": "基于交易日历派生年度范围日历。暂不含北交所。"
     },
     {
       "capability_id": "boards.quotes.daily",
       "support_level": "derived",
       "handler_name": "get_industry_board_quotes",
       "mergeable": false,
-      "notes": "基于 ref.stock.industry 与个股日线派生行业板块日线。"
+      "notes": "基于 ref.stock.industry 与个股日线派生行业板块日线。股票范围限沪深。"
     },
     {
       "capability_id": "concepts.members",
       "support_level": "derived",
       "handler_name": "get_concept_members",
       "mergeable": true,
-      "notes": "基于本地股票行业分类派生板块成分。"
+      "notes": "基于本地股票行业分类派生板块成分。股票范围限沪深。"
     },
     {
       "capability_id": "concepts.quotes.daily",
       "support_level": "derived",
       "handler_name": "get_concept_quotes",
       "mergeable": true,
-      "notes": "基于 ref.concept_stock_membership 与个股日线按成交额加权派生概念强弱指标。"
+      "notes": "基于 ref.concept_stock_membership 与个股日线按成交额加权派生概念强弱指标。股票范围限沪深。"
     },
     {
       "capability_id": "concepts.indicators.money_flow",
       "support_level": "derived",
       "handler_name": "get_concept_money_flow",
       "mergeable": true,
-      "notes": "基于本地板块成分和个股资金流派生 BK 板块资金流。"
+      "notes": "基于本地板块成分和个股资金流派生 BK 板块资金流。股票范围限沪深。"
     },
     {
       "capability_id": "concepts.indicators.money_flow.snapshot",
       "support_level": "derived",
       "handler_name": "get_concept_daily_money_flow_snapshot",
       "mergeable": true,
-      "notes": "基于本地板块成员和个股资金流派生板块资金流快照。"
+      "notes": "基于本地板块成员和个股资金流派生板块资金流快照。股票范围限沪深。"
     }
   ],
   "capability_tags": [

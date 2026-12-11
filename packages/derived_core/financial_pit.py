@@ -7,6 +7,7 @@ import math
 
 from platform_models import StockFinancialPitFactorItem, StockFinancialPitRawItem
 from quotemux.infra.common import parse_date_text
+from quotemux.stock_scope import scoped_stock_code, stock_in_scope
 
 
 FORMULA_VERSION = "derived_market_hub_v1"
@@ -69,10 +70,13 @@ def _consecutive_three_quarter_minimum(
 def _share_lookup(share_rows: list[dict[str, object]]) -> dict[str, tuple[list[str], list[float]]]:
     grouped: dict[str, list[tuple[str, float]]] = defaultdict(list)
     for row in share_rows:
-        code = str(row.get("code", ""))
+        raw_code = row.get("code", "")
+        if not all(stock_in_scope(raw_code, row.get(field)) for field in ("market", "stock_market", "exchange")):
+            continue
+        code = scoped_stock_code(raw_code)
         trade_date = str(row.get("trade_date", ""))
         total_share = row.get("total_share")
-        if code != "" and trade_date != "" and total_share is not None:
+        if trade_date != "" and total_share is not None:
             grouped[code].append((trade_date, float(total_share) * 10000.0))
     return {
         code: ([item[0] for item in sorted(values)], [item[1] for item in sorted(values)])
@@ -112,7 +116,8 @@ def build_financial_pit_factors(
     shares = _share_lookup(share_rows)
     by_code: dict[str, list[StockFinancialPitRawItem]] = defaultdict(list)
     for item in raw_items:
-        by_code[item.code].append(item)
+        if all(stock_in_scope(item.code, getattr(item, field, "")) for field in ("market", "stock_market", "exchange")):
+            by_code[scoped_stock_code(item.code)].append(item)
     factors: list[StockFinancialPitFactorItem] = []
     for code, events in by_code.items():
         state: dict[str, StockFinancialPitRawItem] = {}
