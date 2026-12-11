@@ -3,7 +3,28 @@ from __future__ import annotations
 import pandas as pd
 
 from platform_models import BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, HLSignalItem, NineTurnItem, ShareholderChangeItem, ShareholderCountItem, StockQuoteItem, StockStrategyFactorItem, TechnicalFactorItem, TradingCalendarItem
-from quotemux.infra.common import normalize_stock_code
+from quotemux.index_scope import is_bse_market
+from quotemux.stock_scope import scoped_stock_code, stock_market_condition
+
+
+def _stock_identity(code: object, *markets: object) -> str:
+    """Keep all original exchange tags until after the identity check."""
+    try:
+        normalized = scoped_stock_code(code)
+        for market in markets:
+            scoped_stock_code(normalized, market)
+        return normalized
+    except ValueError:
+        return ""
+
+
+def _item_code(item: object) -> str:
+    return _stock_identity(getattr(item, "code", ""), *(getattr(item, field, "") for field in ("market", "stock_market", "exchange")))
+
+
+def _require_calendar_exchange(exchange: str) -> None:
+    if is_bse_market(exchange):
+        raise ValueError("北交所交易日历已暂停采集")
 
 
 class CurrentPeriodDataIncomplete(ValueError):
@@ -12,10 +33,14 @@ class CurrentPeriodDataIncomplete(ValueError):
 
 def derive_current_stock_bar_30m(code: str, expected_interval_starts: list[str], minute_bars: list[dict[str, object]]) -> dict[str, object]:
     """Derive one mutable 30m Bar only from a complete elapsed 1m prefix."""
-    normalized_code = normalize_stock_code(code)
+    normalized_code = scoped_stock_code(code) if code.strip() else ""
     if normalized_code == "" or expected_interval_starts == []:
         raise CurrentPeriodDataIncomplete("current 30m Bar has no expected elapsed minutes")
-    by_start = {str(item.get("interval_start", "")): item for item in minute_bars}
+    by_start = {
+        str(item.get("interval_start", "")): item
+        for item in minute_bars
+        if _stock_identity(item.get("code", normalized_code), item.get("market"), item.get("stock_market"), item.get("exchange")) == normalized_code
+    }
     missing = [start for start in expected_interval_starts if start not in by_start]
     if missing:
         raise CurrentPeriodDataIncomplete(f"current 30m Bar has unexplained elapsed minutes: {','.join(missing)}")
@@ -37,6 +62,21 @@ def derive_current_stock_bar_30m(code: str, expected_interval_starts: list[str],
         "open": opens[0], "high": max(highs), "low": min(lows), "close": closes[-1],
         "volume": sum(volumes), "amount": sum(amounts), "source_semantics": "derived",
     }
+
+
+_MEMBERSHIP_SCOPE_SQL = """
+    membership.stock_code ~ '^[0-9]{6}$'
+    and (
+        (membership.stock_market = 'SHSE'
+            and (left(membership.stock_code, 1) in ('5', '6') or left(membership.stock_code, 3) = '900'))
+        or (membership.stock_market = 'SZSE'
+            and left(membership.stock_code, 1) not in ('4', '5', '6', '8', '9'))
+    )
+"""
+
+
+def _stock_row_scope_sql(alias: str) -> str:
+    return f"{alias}.code ~ '^[0-9]{{6}}$' and {stock_market_condition(alias)}"
 
 
 BOARD_STOCK_INDUSTRY_MAP = {
@@ -83,6 +123,8 @@ def _normalized_calendar_items(items: list[TradingCalendarItem]) -> list[Trading
 
     by_key: dict[tuple[str, str], TradingCalendarItem] = {}
     for item in items:
+        if is_bse_market(item.exchange):
+            continue
         normalized_date = format_date_value(item.trade_date)
         key = (item.exchange, normalized_date)
         if key not in by_key:
@@ -133,9 +175,11 @@ def _local_stock_bar_1m_items(code: str, start_date: str, end_date: str) -> list
         return []
     items: list[StockQuoteItem] = []
     for _, row in frame.iterrows():
+        if _stock_identity(row["code"], row.get("market"), row.get("stock_market"), row.get("exchange")) != code:
+            continue
         items.append(
             StockQuoteItem(
-                code=str(row["code"]),
+                code=code,
                 trade_time=format_datetime_value(row["trade_time"], "1m"),
                 freq="1m",
                 open=float(row["open"]) if pd.notna(row["open"]) else None,
@@ -265,11 +309,11 @@ def _build_hl_signal_items(code: str, quote_items: list[StockQuoteItem]) -> list
 
 
 def get_technical_factors(code: str, trade_date: str, start_date: str, end_date: str, adjust: str) -> list[TechnicalFactorItem]:
-    normalized = normalize_stock_code(code)
+    normalized = scoped_stock_code(code) if code.strip() else ""
     if normalized == "":
         return []
     quote_items = _quote_mux().stocks.get_quotes(_stock_quotes_request(normalized, "1d", trade_date, start_date, end_date, adjust))
-    return _build_technical_factor_items(quote_items, adjust)
+    return _build_technical_factor_items([item for item in quote_items if _item_code(item) == normalized], adjust)
 
 
 def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") -> list[StockStrategyFactorItem]:
@@ -281,47 +325,20 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
     actual_end = format_date_value(end_date)
     if actual_start == "" or actual_end == "" or actual_start > actual_end:
         raise ValueError("start_date 和 end_date 必须是有效日期，且 start_date 不得晚于 end_date")
-    requested_codes = sorted({normalize_stock_code(item) for item in codes.split(",") if normalize_stock_code(item) != ""})
+    requested_codes = sorted({scoped_stock_code(item) for item in codes.split(",") if item.strip()})
     frame = query_dataframe(
         f"""
-        with candidate_rows as (
+        with requested_rows as (
             select day_rows.*
             from fact.stock_daily_1d day_rows
+            {_STRATEGY_FACTOR_IDENTITY_JOIN_SQL}
             where day_rows.trade_date between %s::date and %s::date
+              and day_rows.code ~ '^[0-9]{{6}}$'
               and (
                   (day_rows.market = 'SHSE' and left(day_rows.code, 1) = '6')
                   or (day_rows.market = 'SZSE' and left(day_rows.code, 1) in ('0', '3'))
-                  or (day_rows.market = 'BJSE' and (left(day_rows.code, 1) in ('4', '8') or left(day_rows.code, 3) = '920'))
               )
               and (%s = '' or day_rows.code = any(%s))
-        ),
-        requested_rows as (
-            select day_rows.*
-            from candidate_rows day_rows
-            {_STRATEGY_FACTOR_IDENTITY_JOIN_SQL}
-            union
-            select day_rows.*
-            from candidate_rows day_rows
-            join ref.stock_code_migration migration
-              on migration.old_market = day_rows.market
-             and migration.old_code = day_rows.code
-             and migration.trade_date = day_rows.trade_date
-             and migration.old_market = 'BJSE'
-             and migration.new_market = 'BJSE'
-            join ref.stock successor_rows
-              on successor_rows.market = migration.new_market
-             and successor_rows.code = migration.new_code
-             and successor_rows.listed_date <= day_rows.trade_date
-             and (successor_rows.delisted_date is null or successor_rows.delisted_date > day_rows.trade_date)
-            where not exists (
-                select 1
-                from ref.stock_code_migration competing_migration
-                where competing_migration.old_market = migration.old_market
-                  and competing_migration.old_code = migration.old_code
-                  and competing_migration.trade_date = migration.trade_date
-                  and (competing_migration.new_market, competing_migration.new_code)
-                      is distinct from (migration.new_market, migration.new_code)
-            )
         ),
         requested_stocks as (
             select distinct market, code
@@ -503,25 +520,25 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
 
 
 def get_shareholder_changes(code: str, trade_date: str, start_date: str, end_date: str) -> list[ShareholderChangeItem]:
-    normalized = normalize_stock_code(code)
+    normalized = scoped_stock_code(code) if code.strip() else ""
     if normalized == "":
         return []
     count_items = _quote_mux().stocks.get_shareholder_count(normalized, trade_date, start_date, end_date)
-    return _build_shareholder_change_items(count_items)
+    return _build_shareholder_change_items([item for item in count_items if _item_code(item) == normalized])
 
 
 def get_hl_signal(code: str, trade_date: str, start_date: str, end_date: str) -> list[HLSignalItem]:
-    normalized = normalize_stock_code(code)
+    normalized = scoped_stock_code(code) if code.strip() else ""
     if normalized == "":
         return []
     quote_items = _quote_mux().stocks.get_quotes(_stock_quotes_request(normalized, "1m", trade_date, start_date, end_date, "none"))
-    return _build_hl_signal_items(normalized, quote_items)
+    return _build_hl_signal_items(normalized, [item for item in quote_items if _item_code(item) == normalized])
 
 
 def get_nine_turn(code: str, freq: str, trade_date: str, start_date: str, end_date: str) -> list[NineTurnItem]:
     from quotemux.infra.common import format_date_value
 
-    normalized = normalize_stock_code(code)
+    normalized = scoped_stock_code(code) if code.strip() else ""
     actual_freq = freq or "daily"
     quote_freq = "1d" if actual_freq in {"D", "daily"} else actual_freq
     if normalized == "":
@@ -534,8 +551,10 @@ def get_nine_turn(code: str, freq: str, trade_date: str, start_date: str, end_da
     seed_days = -60 if quote_freq == "1d" else 0
     seed_start = _offset_date_text(request_start, seed_days) if request_start and seed_days != 0 else request_start
     quote_items = _local_stock_bar_1m_items(normalized, seed_start or request_start, request_end) if quote_freq == "1m" else []
+    quote_items = [item for item in quote_items if _item_code(item) == normalized]
     if quote_items == []:
         quote_items = _quote_mux().stocks.get_quotes(_stock_quotes_request(normalized, quote_freq, "", seed_start or request_start, request_end, "none"))
+        quote_items = [item for item in quote_items if _item_code(item) == normalized]
     if quote_items == []:
         return []
     frame = pd.DataFrame([item.model_dump() for item in quote_items])
@@ -585,6 +604,7 @@ def get_nine_turn(code: str, freq: str, trade_date: str, start_date: str, end_da
 def get_previous_trading_days(exchange: str, trade_date: str, n: int) -> list[TradingCalendarItem]:
     from quotemux.infra.common import format_date_value, parse_date_text
 
+    _require_calendar_exchange(exchange)
     actual_trade_date = format_date_value(trade_date)
     if n <= 0:
         return []
@@ -604,6 +624,7 @@ def get_next_trading_days(exchange: str, trade_date: str, n: int) -> list[Tradin
 
     from quotemux.infra.common import format_date_value, parse_date_text
 
+    _require_calendar_exchange(exchange)
     actual_trade_date = format_date_value(trade_date)
     if n <= 0:
         return []
@@ -625,6 +646,7 @@ def get_next_trading_days(exchange: str, trade_date: str, n: int) -> list[Tradin
 
 
 def get_yearly_trading_calendar(exchange: str, start_year: int, end_year: int) -> list[TradingCalendarItem]:
+    _require_calendar_exchange(exchange)
     return _normalized_calendar_items(_quote_mux().markets.get_trading_calendar(_trading_calendar_request(exchange, f"{start_year}-01-01", f"{end_year}-12-31", None)))
 
 
@@ -634,7 +656,7 @@ def get_board_members(board_code: str, trade_date: str) -> list[BoardMemberItem]
     from quotemux.infra.db.client import query_dataframe
 
     frame = query_dataframe(
-        """
+        f"""
         select
             stock.code,
             stock.name
@@ -642,6 +664,7 @@ def get_board_members(board_code: str, trade_date: str) -> list[BoardMemberItem]
         join ref.stock stock
           on stock.industry = board.name
         where board.board_code = %s
+          and {_stock_row_scope_sql("stock")}
           and board.board_type = 'industry'
           and board.status = 'active'
           and (stock.delisted_date is null or stock.delisted_date >= current_date)
@@ -683,16 +706,18 @@ def _board_quote_frame(board_codes: list[str], start_date: str, end_date: str) -
     if board_codes == [] or start_date == "" or end_date == "":
         return pd.DataFrame()
     return query_dataframe(
-        """
+        f"""
         with target_member_rows as (
             select
                 membership.board_code,
+                membership.stock_market as market,
                 membership.stock_code as code,
                 membership.weight,
                 membership.valid_from,
                 membership.valid_to
             from ref.board_stock_membership membership
             where membership.board_code = any(%s)
+              and {_MEMBERSHIP_SCOPE_SQL}
               and membership.valid_from <= %s::date
               and (membership.valid_to is null or membership.valid_to >= %s::date)
         ),
@@ -702,12 +727,14 @@ def _board_quote_frame(board_codes: list[str], start_date: str, end_date: str) -
                 max(membership.valid_from) as valid_from
             from ref.board_stock_membership membership
             where membership.board_code = any(%s)
+              and {_MEMBERSHIP_SCOPE_SQL}
               and membership.valid_from <= %s::date
             group by membership.board_code
         ),
         fallback_member_rows as (
             select
                 membership.board_code,
+                membership.stock_market as market,
                 membership.stock_code as code,
                 membership.weight,
                 membership.valid_from,
@@ -716,7 +743,8 @@ def _board_quote_frame(board_codes: list[str], start_date: str, end_date: str) -
             join fallback_member_dates latest
               on latest.board_code = membership.board_code
              and latest.valid_from = membership.valid_from
-            where not exists (
+            where {_MEMBERSHIP_SCOPE_SQL}
+              and not exists (
                 select 1
                 from target_member_rows target
                 where target.board_code = membership.board_code
@@ -737,7 +765,9 @@ def _board_quote_frame(board_codes: list[str], start_date: str, end_date: str) -
                 stock_rows.amount,
                 lag(stock_rows.close) over (partition by member_rows.board_code, stock_rows.code order by stock_rows.trade_date) as pre_close
             from member_rows
-            join fact.stock_daily_1d stock_rows on stock_rows.code = member_rows.code
+            join fact.stock_daily_1d stock_rows
+              on stock_rows.market = member_rows.market
+             and stock_rows.code = member_rows.code
             where stock_rows.trade_date between %s and %s
               and stock_rows.is_suspended = false
               and stock_rows.is_st = false
@@ -792,7 +822,7 @@ def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_
     if concept_ids == [] or start_date == "" or end_date == "":
         return pd.DataFrame()
     return query_dataframe(
-        """
+        f"""
         with snapshot_dates as (
             select
                 membership.concept_id,
@@ -802,6 +832,7 @@ def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_
                 ) as valid_from
             from ref.concept_stock_membership membership
             where membership.concept_id = any(%s)
+              and {_MEMBERSHIP_SCOPE_SQL}
             group by membership.concept_id
         ),
         member_rows as (
@@ -813,7 +844,8 @@ def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_
             join snapshot_dates snapshot
               on snapshot.concept_id = membership.concept_id
              and snapshot.valid_from = membership.valid_from
-            where membership.valid_to is null or membership.valid_to >= %s::date
+            where {_MEMBERSHIP_SCOPE_SQL}
+              and (membership.valid_to is null or membership.valid_to >= %s::date)
         ),
         daily_rows as (
             select
@@ -873,7 +905,7 @@ def _canonical_concept_quote_snapshot_frame(concept_ids: list[str], trade_date: 
     if concept_ids == [] or trade_date == "":
         return pd.DataFrame()
     return query_dataframe(
-        """
+        f"""
         with snapshot_dates as (
             select
                 membership.concept_id,
@@ -883,6 +915,7 @@ def _canonical_concept_quote_snapshot_frame(concept_ids: list[str], trade_date: 
                 ) as valid_from
             from ref.concept_stock_membership membership
             where membership.concept_id = any(%s)
+              and {_MEMBERSHIP_SCOPE_SQL}
             group by membership.concept_id
         ),
         member_rows as (
@@ -894,12 +927,14 @@ def _canonical_concept_quote_snapshot_frame(concept_ids: list[str], trade_date: 
             join snapshot_dates snapshot
               on snapshot.concept_id = membership.concept_id
              and snapshot.valid_from = membership.valid_from
-            where membership.valid_to is null or membership.valid_to >= %s::date
+            where {_MEMBERSHIP_SCOPE_SQL}
+              and (membership.valid_to is null or membership.valid_to >= %s::date)
         ),
         previous_trade_date as (
             select max(trade_date) as trade_date
-            from fact.stock_daily_1d
+            from fact.stock_daily_1d previous_daily
             where trade_date < %s::date
+              and {_stock_row_scope_sql("previous_daily")}
         ),
         daily_rows as (
             select
@@ -991,6 +1026,7 @@ def _industry_board_quote_frame(start_date: str, end_date: str, board_codes: lis
               on stock_ref.market = stock_rows.market
              and stock_ref.code = stock_rows.code
             where stock_rows.trade_date between %s::date and %s::date
+              and {_stock_row_scope_sql('stock_rows')}
               and stock_ref.industry <> ''
               {industry_filter}
               and coalesce(stock_rows.is_suspended, false) = false
@@ -1112,16 +1148,18 @@ def _board_quote_snapshot_frame(board_codes: list[str], trade_date: str) -> pd.D
     if board_codes == [] or trade_date == "":
         return pd.DataFrame()
     return query_dataframe(
-        """
+        f"""
         with target_member_rows as (
             select
                 membership.board_code,
+                membership.stock_market as market,
                 membership.stock_code as code,
                 membership.weight,
                 membership.valid_from,
                 membership.valid_to
             from ref.board_stock_membership membership
             where membership.board_code = any(%s)
+              and {_MEMBERSHIP_SCOPE_SQL}
               and membership.valid_from <= %s::date
               and (membership.valid_to is null or membership.valid_to >= %s::date)
         ),
@@ -1131,12 +1169,14 @@ def _board_quote_snapshot_frame(board_codes: list[str], trade_date: str) -> pd.D
                 max(membership.valid_from) as valid_from
             from ref.board_stock_membership membership
             where membership.board_code = any(%s)
+              and {_MEMBERSHIP_SCOPE_SQL}
               and membership.valid_from <= %s::date
             group by membership.board_code
         ),
         fallback_member_rows as (
             select
                 membership.board_code,
+                membership.stock_market as market,
                 membership.stock_code as code,
                 membership.weight,
                 membership.valid_from,
@@ -1145,7 +1185,8 @@ def _board_quote_snapshot_frame(board_codes: list[str], trade_date: str) -> pd.D
             join fallback_member_dates latest
               on latest.board_code = membership.board_code
              and latest.valid_from = membership.valid_from
-            where not exists (
+            where {_MEMBERSHIP_SCOPE_SQL}
+              and not exists (
                 select 1
                 from target_member_rows target
                 where target.board_code = membership.board_code
@@ -1158,8 +1199,9 @@ def _board_quote_snapshot_frame(board_codes: list[str], trade_date: str) -> pd.D
         ),
         previous_trade_date as (
             select max(trade_date) as trade_date
-            from fact.stock_daily_1d
+            from fact.stock_daily_1d previous_daily
             where trade_date < %s::date
+              and {_stock_row_scope_sql("previous_daily")}
         ),
         daily_rows as (
             select
@@ -1172,10 +1214,12 @@ def _board_quote_snapshot_frame(board_codes: list[str], trade_date: str) -> pd.D
                 previous_rows.close as pre_close
             from member_rows
             join fact.stock_daily_1d stock_rows
-              on stock_rows.code = member_rows.code
+              on stock_rows.market = member_rows.market
+             and stock_rows.code = member_rows.code
              and stock_rows.trade_date = %s::date
             left join fact.stock_daily_1d previous_rows
-              on previous_rows.code = stock_rows.code
+              on previous_rows.market = stock_rows.market
+             and previous_rows.code = stock_rows.code
              and previous_rows.trade_date = (select trade_date from previous_trade_date)
             where stock_rows.is_suspended = false
               and stock_rows.is_st = false
@@ -1308,7 +1352,8 @@ def _selected_tushare_money_flow_instance():
 
 
 def _tushare_daily_stock_money_flow(date_value: str, member_codes: set[str]) -> pd.DataFrame:
-    if member_codes == set():
+    member_codes = {normalized for code in member_codes if (normalized := _stock_identity(code))}
+    if not member_codes:
         return pd.DataFrame()
 
     try:
@@ -1354,7 +1399,10 @@ def _tushare_daily_stock_money_flow(date_value: str, member_codes: set[str]) -> 
 
 
 def _aggregate_board_money_flow(normalized: str, scope: str, date_value: str, codes: list[str]) -> BoardMoneyFlowItem | None:
-    fast_frame = _tushare_daily_stock_money_flow(date_value, set(codes))
+    members = {normalized for code in codes if (normalized := _stock_identity(code))}
+    if not members:
+        return None
+    fast_frame = _tushare_daily_stock_money_flow(date_value, members)
     if fast_frame.empty:
         return None
     inflow = _sum_optional_column(fast_frame, "main_inflow")
@@ -1398,7 +1446,7 @@ def get_board_money_flow(board_code: str, trade_date: str, start_date: str, end_
     rows: list[BoardMoneyFlowItem] = []
     for date_value in date_values:
         member_items = quote_mux.concepts.get_members(normalized, date_value)
-        codes = [item.code for item in member_items if item.code != ""]
+        codes = list(dict.fromkeys(filter(None, map(_item_code, member_items))))
         if codes == []:
             continue
         fast_item = _aggregate_board_money_flow(normalized, scope, date_value, codes)
@@ -1406,6 +1454,8 @@ def get_board_money_flow(board_code: str, trade_date: str, start_date: str, end_
             rows.append(fast_item)
             continue
         flow_items = quote_mux.stocks.get_money_flow_batch(",".join(codes), date_value, "main")
+        members = set(codes)
+        flow_items = [item for item in flow_items if _item_code(item) in members]
         if flow_items == []:
             continue
         frame = pd.DataFrame([item.model_dump() for item in flow_items])
@@ -1462,10 +1512,11 @@ def _money_flow_snapshot_board_codes(trade_date: str) -> list[str]:
     if actual_trade_date == "":
         return []
     frame = query_dataframe(
-        """
+        f"""
         select distinct membership.board_code
         from ref.board_stock_membership membership
-        where membership.valid_from <= %s::date
+        where {_MEMBERSHIP_SCOPE_SQL}
+          and membership.valid_from <= %s::date
           and (membership.valid_to is null or membership.valid_to >= %s::date)
         order by membership.board_code
         """,
