@@ -199,7 +199,7 @@
       "support_level": "static",
       "handler_name": "get_market_sessions",
       "mergeable": true,
-      "notes": "本地固定交易时段"
+      "notes": "本地固定交易时段，仅支持沪深证券代码"
     },
     {
       "capability_id": "rankings.research.broker_monthly_picks",
