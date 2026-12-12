@@ -9,9 +9,10 @@ import duckdb
 from platform_models import BoardCatalogItem, BoardMemberItem, BoardQuoteItem, LimitOrderAmountItem
 from quotemux.infra.provider_config import get_provider_config_value
 
+from .approved_members import CONCEPT_PROVIDER_BY_BOARD_TYPE, concept_member_partition_path
+
 
 DEFAULT_WAREHOUSE_ROOT = "/data/crawler-provider/data/warehouse"
-CONCEPT_PROVIDER_BY_BOARD_TYPE = {"ths": "ths", "em": "eastmoney"}
 
 
 def _warehouse_root() -> Path:
@@ -99,7 +100,7 @@ def _concept_trend_path(provider: str, trade_date: str) -> Path:
 
 
 def _concept_member_path(provider: str, concept_code: str, trade_date: str) -> Path:
-    return _warehouse_root() / "concept_members" / f"provider={provider}" / f"month={_month_text(trade_date)}" / f"concept_members_{concept_code}_{trade_date}.parquet"
+    return concept_member_partition_path(_warehouse_root(), provider, concept_code, trade_date)
 
 
 def _latest_concept_catalog_path(provider: str) -> Path | None:
@@ -364,7 +365,7 @@ def get_concept_quotes(concept_ids: list[str], freq: str, trade_date: str, start
 def get_concept_members(concept_id: str, trade_date: str) -> list[BoardMemberItem]:
     board_type, concept_code = _concept_selector(concept_id)
     actual_trade_date = _date_text(trade_date)
-    if concept_code == "":
+    if concept_code == "" or (trade_date and not actual_trade_date):
         return []
     items: list[BoardMemberItem] = []
     providers = (_concept_provider(board_type),) if board_type != "" else tuple(CONCEPT_PROVIDER_BY_BOARD_TYPE.values())
@@ -372,23 +373,30 @@ def get_concept_members(concept_id: str, trade_date: str) -> list[BoardMemberIte
         path = _concept_member_path(provider, concept_code, actual_trade_date) if actual_trade_date != "" else _latest_concept_member_path(provider, concept_code)
         if path is None:
             continue
+        partition_day = actual_trade_date or _date_text(path.stem.rsplit("_", 1)[-1])
+        if not partition_day:
+            continue
         rows = _read_rows(
             path,
             """
             select provider, trading_date, concept_code, stock_code
-            from read_parquet(?)
+            from read_parquet(?, hive_partitioning = false)
             order by stock_code
             """,
         )
         for row in rows:
-            if str(row[2]).strip() != concept_code:
+            if (
+                str(row[0]).strip() != provider
+                or _date_text(str(row[1])) != partition_day
+                or str(row[2]).strip() != concept_code
+            ):
                 continue
             items.append(
                 BoardMemberItem(
                     board_code=concept_code,
                     code=str(row[3]).zfill(6),
                     name="",
-                    join_date=_date_text(str(row[1])),
+                    join_date=partition_day,
                 )
             )
     return sorted(items, key=lambda item: (item.board_code, item.code))
