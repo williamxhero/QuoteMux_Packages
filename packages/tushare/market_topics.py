@@ -1,11 +1,14 @@
 ﻿from __future__ import annotations
 
+from datetime import date
+
 import pandas as pd
 
-from quotemux.infra.cache.store import filter_frame_by_date_range
+from quotemux.infra.cache.store import filter_frame_by_date_range, normalize_day_key
 from platform_models import AuctionItem, BlockTradeItem, ConnectActiveTop10Item, ConnectCapitalFlowItem, ConnectQuotaItem, DragonTigerInstitutionItem, DragonTigerItem, HotMoneyDetailItem, HotMoneyProfileItem
 from quotemux.infra.common import normalize_stock_code, split_csv, stock_code_to_ts
 from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE, scoped_stock_code, scoped_stock_item_code
+from .._stock_rows import requested_stock_code, scoped_stock_row_code
 from .helpers import normalize_date_range, plan_days, query_frame, read_cached_once, read_cached_ranges
 from .stocks import get_auctions
 
@@ -258,32 +261,98 @@ def get_block_trades(trade_date: str, start_date: str, end_date: str, code: str,
     ]
 
 
+def _scoped_dragon_tiger_frame(frame: pd.DataFrame, requested_code: str) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    codes = frame.apply(scoped_stock_row_code, axis=1)
+    in_scope = (codes == requested_code) if requested_code else (codes != "")
+    return frame.loc[in_scope].assign(code=codes.loc[in_scope])
+
+
+_DRAGON_TIGER_AMOUNTS = ("buy_amount", "sell_amount", "net_amount")
+_DRAGON_TIGER_IDENTITY = ("trade_date", "code", "name")
+_DRAGON_TIGER_FIELDS = (*_DRAGON_TIGER_IDENTITY, "reason", *_DRAGON_TIGER_AMOUNTS)
+_DRAGON_TIGER_INST_FIELDS = (*_DRAGON_TIGER_IDENTITY, *_DRAGON_TIGER_AMOUNTS, "institution_count")
+
+
+def _cache_trade_day(value: object) -> str:
+    try:
+        day = normalize_day_key(value.strip() if isinstance(value, str) else value)
+    except (TypeError, ValueError):
+        return ""
+    if not day or isinstance(value, date):
+        return day
+    # strptime also accepts some noncanonical dates, such as a seven-digit day.
+    iso_day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    return day if str(value).strip() in {day, iso_day} else ""
+
+
+def _usable_dragon_tiger_cache(
+    frame: pd.DataFrame, requested_code: str, fields: tuple[str, ...],
+) -> pd.DataFrame:
+    if frame.empty or not frame.columns.is_unique or not set(fields).issubset(frame.columns):
+        return pd.DataFrame(columns=fields)
+
+    days = frame["trade_date"].map(_cache_trade_day)
+    if (days == "").any():
+        # Without a day for every row, none of this file's existing coverage can be attributed safely.
+        return pd.DataFrame(columns=fields)
+    codes = frame.apply(scoped_stock_row_code, axis=1)
+    valid = (codes == requested_code) if requested_code else (codes != "")
+    text_fields = ("name", "reason") if "reason" in fields else ("name",)
+    for field in text_fields:
+        valid &= frame[field].isna() | frame[field].map(lambda value: isinstance(value, str))
+
+    projected = {"trade_date": days, "code": codes}
+    numeric_fields = _DRAGON_TIGER_AMOUNTS + (("institution_count",) if "institution_count" in fields else ())
+    for field in numeric_fields:
+        raw = frame[field]
+        number = pd.to_numeric(raw, errors="coerce")
+        finite = number.abs() < float("inf")
+        if field == "institution_count":
+            finite &= (number >= 0) & (number % 1 == 0)
+        valid &= raw.isna() | finite
+        projected[field] = number
+
+    # A good row in the same cached day cannot establish coverage for the missing rows.
+    bad_days = days.loc[~valid]
+    usable = valid & ~days.isin(bad_days)
+    return frame.loc[usable].assign(**{field: values.loc[usable] for field, values in projected.items()})
+
+
 def _fetch_dragon_tiger_frame(start_value: str, end_value: str, code: str) -> pd.DataFrame:
     kwargs: dict[str, object] = {"start_date": start_value, "end_date": end_value}
     if code:
         kwargs["ts_code"] = stock_code_to_ts(code)
-    df = query_frame("top_list", **kwargs)
-    if df.empty:
-        return df
-    work = df.copy()
+    work = _scoped_dragon_tiger_frame(query_frame("top_list", **kwargs), code)
+    if work.empty:
+        return work
     work["trade_date"] = work["trade_date"].astype(str)
-    work["code"] = work["ts_code"].astype(str).str.split(".").str[0] if "ts_code" in work.columns else normalize_stock_code(code)
+    if "name" not in work:
+        work["name"] = ""
+    if "reason" not in work:
+        work["reason"] = ""
     work["buy_amount"] = work["l_buy"] if "l_buy" in work.columns else None
     work["sell_amount"] = work["l_sell"] if "l_sell" in work.columns else None
     work["net_amount"] = work["net_amount"] if "net_amount" in work.columns else None
-    return work[["trade_date", "code", "name", "reason", "buy_amount", "sell_amount", "net_amount"]]
+    return work[list(_DRAGON_TIGER_FIELDS)]
 
 
 def get_dragon_tiger(trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[DragonTigerItem]:
+    requested_code = requested_stock_code(code)
+    if requested_code is None:
+        return []
     actual_start, actual_end = normalize_date_range(trade_date, start_date, end_date, 30)
     cache_df = read_cached_ranges(
         ["markets", "participants", "dragon-tiger"],
-        {"code": normalize_stock_code(code) or "all"},
+        {"code": requested_code or "all", "market_scope": STOCK_FINANCIAL_MARKET_SCOPE},
         "trade_date",
         actual_start,
         actual_end,
         "day",
-        lambda start_value, end_value: _fetch_dragon_tiger_frame(start_value, end_value, code),
+        lambda start_value, end_value: _fetch_dragon_tiger_frame(start_value, end_value, requested_code),
+        extra_key_columns=("reason",),
+        cache_filter=lambda frame: _usable_dragon_tiger_cache(frame, requested_code, _DRAGON_TIGER_FIELDS),
     )
     filtered_df = filter_frame_by_date_range(cache_df, "trade_date", actual_start, actual_end)
     if filtered_df.empty or "trade_date" not in filtered_df.columns:
@@ -306,29 +375,35 @@ def _fetch_dragon_tiger_inst_frame(start_value: str, end_value: str, code: str) 
     kwargs: dict[str, object] = {"start_date": start_value, "end_date": end_value}
     if code:
         kwargs["ts_code"] = stock_code_to_ts(code)
-    df = query_frame("top_inst", **kwargs)
-    if df.empty:
-        return df
-    work = df.copy()
+    work = _scoped_dragon_tiger_frame(query_frame("top_inst", **kwargs), code)
+    if work.empty:
+        return work
     work["trade_date"] = work["trade_date"].astype(str)
-    work["code"] = work["ts_code"].astype(str).str.split(".").str[0] if "ts_code" in work.columns else normalize_stock_code(code)
+    if "name" not in work:
+        work["name"] = ""
     work["buy_amount"] = work["buy"] if "buy" in work.columns else None
     work["sell_amount"] = work["sell"] if "sell" in work.columns else None
     work["net_amount"] = work["net_buy"] if "net_buy" in work.columns else work["net_amount"] if "net_amount" in work.columns else None
     work["institution_count"] = 1
-    return work[["trade_date", "code", "name", "buy_amount", "sell_amount", "net_amount", "institution_count"]]
+    seat_fields = [field for field in ("exalter", "side", "reason") if field in work]
+    return work[[*_DRAGON_TIGER_INST_FIELDS, *seat_fields]]
 
 
 def get_dragon_tiger_institutions(trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[DragonTigerInstitutionItem]:
+    requested_code = requested_stock_code(code)
+    if requested_code is None:
+        return []
     actual_start, actual_end = normalize_date_range(trade_date, start_date, end_date, 30)
     cache_df = read_cached_ranges(
         ["markets", "participants", "dragon-tiger-institutions"],
-        {"code": normalize_stock_code(code) or "all"},
+        {"code": requested_code or "all", "market_scope": STOCK_FINANCIAL_MARKET_SCOPE},
         "trade_date",
         actual_start,
         actual_end,
         "day",
-        lambda start_value, end_value: _fetch_dragon_tiger_inst_frame(start_value, end_value, code),
+        lambda start_value, end_value: _fetch_dragon_tiger_inst_frame(start_value, end_value, requested_code),
+        extra_key_columns=("exalter", "side", "reason", "buy_amount", "sell_amount", "net_amount"),
+        cache_filter=lambda frame: _usable_dragon_tiger_cache(frame, requested_code, _DRAGON_TIGER_INST_FIELDS),
     )
     filtered_df = filter_frame_by_date_range(cache_df, "trade_date", actual_start, actual_end)
     if filtered_df.empty or "trade_date" not in filtered_df.columns:
