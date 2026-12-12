@@ -5,6 +5,7 @@ import pandas as pd
 from quotemux.infra.cache.store import filter_frame_by_date_range
 from platform_models import AuctionItem, BlockTradeItem, ConnectActiveTop10Item, ConnectCapitalFlowItem, ConnectQuotaItem, DragonTigerInstitutionItem, DragonTigerItem, HotMoneyDetailItem, HotMoneyProfileItem
 from quotemux.infra.common import normalize_stock_code, split_csv, stock_code_to_ts
+from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE, scoped_stock_code, scoped_stock_item_code
 from .helpers import normalize_date_range, plan_days, query_frame, read_cached_once, read_cached_ranges
 from .stocks import get_auctions
 
@@ -187,16 +188,34 @@ def get_connect_active_top10(trade_date: str, start_date: str, end_date: str, ma
     return items[:limit]
 
 
+def _scoped_block_trade_frame(frame: pd.DataFrame, requested_code: str) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+
+    def row_code(row: pd.Series) -> str:
+        identity = row.to_dict()
+        code = identity.get("code", "")
+        if pd.isna(code) or not str(code).strip():
+            identity["code"] = identity.get("ts_code", "")
+        try:
+            code = scoped_stock_item_code(identity)
+        except ValueError:
+            return ""
+        return code if not requested_code or code == requested_code else ""
+
+    codes = frame.apply(row_code, axis=1)
+    in_scope = codes != ""
+    return frame.loc[in_scope].assign(code=codes.loc[in_scope])
+
+
 def _fetch_block_trade_frame(start_value: str, end_value: str, code: str) -> pd.DataFrame:
     kwargs: dict[str, object] = {"start_date": start_value, "end_date": end_value}
     if code:
         kwargs["ts_code"] = stock_code_to_ts(code)
-    df = query_frame("block_trade", **kwargs)
-    if df.empty:
-        return df
-    work = df.copy()
+    work = _scoped_block_trade_frame(query_frame("block_trade", **kwargs), code)
+    if work.empty:
+        return work
     work["trade_date"] = work["trade_date"].astype(str)
-    work["code"] = work["ts_code"].astype(str).str.split(".").str[0] if "ts_code" in work.columns else normalize_stock_code(code)
     if "name" not in work.columns:
         work["name"] = ""
     work["buyer"] = work["buyer"] if "buyer" in work.columns else ""
@@ -205,17 +224,23 @@ def _fetch_block_trade_frame(start_value: str, end_value: str, code: str) -> pd.
 
 
 def get_block_trades(trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[BlockTradeItem]:
+    try:
+        requested_code = scoped_stock_code(code) if code.strip() else ""
+    except ValueError:
+        return []
     actual_start, actual_end = normalize_date_range(trade_date, start_date, end_date, 30)
     cache_df = read_cached_ranges(
         ["markets", "events", "block-trades"],
-        {"code": normalize_stock_code(code) or "all"},
+        {"code": requested_code or "all", "market_scope": STOCK_FINANCIAL_MARKET_SCOPE},
         "trade_date",
         actual_start,
         actual_end,
         "day",
-        lambda start_value, end_value: _fetch_block_trade_frame(start_value, end_value, code),
+        lambda start_value, end_value: _fetch_block_trade_frame(start_value, end_value, requested_code),
+        extra_key_columns=("buyer", "seller", "price", "volume", "amount"),
     )
     filtered_df = filter_frame_by_date_range(cache_df, "trade_date", actual_start, actual_end)
+    filtered_df = _scoped_block_trade_frame(filtered_df, requested_code)
     if filtered_df.empty or "trade_date" not in filtered_df.columns:
         return []
     return [
