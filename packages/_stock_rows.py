@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pandas as pd
 
+from quotemux.infra.common import split_csv
 from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code
 
 
@@ -23,6 +24,7 @@ _VENUE_ALIASES = {
     "深市": "SZSE",
 }
 STOCK_CODE_FIELDS = ("股票代码", "代码", "浠ｇ爜", "证券代码", "code", "ts_code", "SECURITY_CODE")
+AUCTION_CODE_FIELDS = (*STOCK_CODE_FIELDS, "symbol")
 
 
 def requested_stock_code(code: str) -> str | None:
@@ -33,15 +35,41 @@ def requested_stock_code(code: str) -> str | None:
         return None
 
 
-def _text(value: object) -> str:
-    return "" if value is None or pd.isna(value) else str(value).strip()
-
-
-def scoped_stock_row_code(row: pd.Series, code_fields: tuple[str, ...] = STOCK_CODE_FIELDS) -> str:
-    """Validate every original code and venue before returning a bare stock code."""
-    raw_codes = (_text(row.get(field)) for field in code_fields)
+def requested_stock_codes(codes: str) -> tuple[str, ...] | None:
+    """Validate all explicit members before any request can use a canonical code."""
+    if not isinstance(codes, str):
+        return None
+    members = split_csv(codes)
+    if not members and codes.strip():
+        return None
     try:
-        codes = {scoped_stock_code(raw_code) for raw_code in raw_codes if raw_code}
+        return tuple(scoped_stock_code(member) for member in members)
+    except ValueError:
+        return None
+
+
+def _text(value: object) -> str:
+    return "" if pd.api.types.is_scalar(value) and pd.isna(value) else str(value).strip()
+
+
+def _auction_symbol_code(symbol: str) -> str:
+    # The tick API identifies a stock by a two-letter exchange followed by its code.
+    if len(symbol) == 8 and symbol[:2].upper() in {"SH", "SZ", "BJ"}:
+        return f"{symbol[:2]}.{symbol[2:]}"
+    return symbol
+
+
+def scoped_stock_row_code(
+    row: pd.Series, code_fields: tuple[str, ...] = STOCK_CODE_FIELDS, *, bound_code: str = "",
+) -> str:
+    """Validate every original code and venue before returning a bare stock code."""
+    raw_codes = {field: _text(row.get(field)) for field in code_fields}
+    if "symbol" in raw_codes:
+        raw_codes["symbol"] = _auction_symbol_code(raw_codes["symbol"])
+    try:
+        codes = {scoped_stock_code(raw_code) for raw_code in raw_codes.values() if raw_code}
+        if bound_code:
+            codes.add(bound_code)
         if len(codes) != 1:
             return ""
         code, = codes

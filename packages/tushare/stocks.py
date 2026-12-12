@@ -1,6 +1,6 @@
 ﻿from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 import threading
 
 import pandas as pd
@@ -8,7 +8,9 @@ import pandas as pd
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_date_range, merge_cache_frame, read_cache_frame, write_cache_frame
 from platform_models import AuctionItem, BSECodeMappingItem, HKConnectTargetItem, ManagementRewardItem, NineTurnItem, RankingBrokerPickItem, RankingResearchReportItem, ResearchReportItem, StockAHComparisonItem, StockArchiveItem, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinanceIndicatorItem, StockManagerItem, StockPremarketItem, StockProfileItem, StockRiskFlagItem, SurveyItem
 from quotemux.infra.common import format_date_value, normalize_stock_code, split_csv, stock_code_to_ts
-from .helpers import normalize_date_range, normalize_period_range, plan_days, query_frame, read_cached_once, read_cached_ranges
+from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE
+from .._stock_rows import AUCTION_CODE_FIELDS, requested_stock_code, scoped_stock_row_code
+from .helpers import cache_trade_day, normalize_date_range, normalize_period_range, plan_days, query_frame, read_cached_once, read_cached_ranges
 
 
 # Tushare's bse_mapping `list_date` is the issuer's original listing date, not
@@ -820,37 +822,79 @@ def get_premarket(code: str, trade_date: str, start_date: str, end_date: str) ->
     ]
 
 
+_AUCTION_VALUES = ("price", "volume", "amount")
+_AUCTION_FIELDS = ("code", "trade_date", "auction_time", *_AUCTION_VALUES, "session")
+
+
+def _usable_auction_cache(frame: pd.DataFrame, code: str, session: str) -> pd.DataFrame:
+    if frame.empty or not frame.columns.is_unique or not set(_AUCTION_FIELDS).issubset(frame.columns):
+        return pd.DataFrame(columns=_AUCTION_FIELDS)
+    days = frame["trade_date"].map(cache_trade_day)
+    if days.eq("").any():
+        # A row with no identifiable day prevents any day in this file from proving coverage.
+        return pd.DataFrame(columns=_AUCTION_FIELDS)
+
+    codes = frame.apply(scoped_stock_row_code, axis=1, args=(AUCTION_CODE_FIELDS,))
+    valid = codes.eq(code) if code else codes.ne("")
+    valid &= frame["session"].eq(session).fillna(False)
+    valid &= frame["auction_time"].isna() | frame["auction_time"].map(lambda value: isinstance(value, str))
+    projected = {"trade_date": days, "code": codes}
+    for field in _AUCTION_VALUES:
+        raw = frame[field]
+        number = pd.to_numeric(raw, errors="coerce")
+        valid &= raw.isna() | (number.abs() < float("inf"))
+        projected[field] = number
+
+    # A valid row on a poisoned date must not suppress its refill.
+    usable = valid & ~days.isin(days.loc[~valid])
+    return frame.loc[usable, list(_AUCTION_FIELDS)].assign(**{field: values.loc[usable] for field, values in projected.items()})
+
+
 def _fetch_auction_day(code: str, session: str, trade_date: str) -> pd.DataFrame:
     api_name = "stk_auction_o" if session == "open" else "stk_auction_c"
     df = query_frame(api_name, trade_date=trade_date)
     if df.empty:
         return df
-    work = df.copy()
-    work["code"] = work["ts_code"].astype(str).str.split(".").str[0] if "ts_code" in work.columns else work["code"].astype(str)
-    actual_code = normalize_stock_code(code)
-    if actual_code != "":
-        work = work[work["code"] == actual_code]
-        if work.empty:
-            return work
+    codes = df.apply(scoped_stock_row_code, axis=1, args=(AUCTION_CODE_FIELDS,))
+    in_scope = codes.eq(code) if code else codes.ne("")
+    if "trade_date" in df:
+        raw_days = df["trade_date"]
+        in_scope &= raw_days.isna() | raw_days.eq("") | raw_days.map(cache_trade_day).eq(trade_date)
+    work = df.loc[in_scope].assign(code=codes.loc[in_scope])
+    if work.empty:
+        return work
     work["trade_date"] = trade_date
-    work["auction_time"] = work["trade_time"] if "trade_time" in work.columns else ""
+    work["auction_time"] = (
+        work["trade_time"].map(lambda value: str(value) if isinstance(value, (datetime, time)) else value)
+        if "trade_time" in work else ""
+    )
     work["price"] = work["price"] if "price" in work.columns else work["match_price"] if "match_price" in work.columns else None
     work["volume"] = work["vol"] if "vol" in work.columns else work["volume"] if "volume" in work.columns else None
+    work["amount"] = work["amount"] if "amount" in work else None
     work["session"] = session
-    return work[["code", "trade_date", "auction_time", "price", "volume", "amount", "session"]]
+    return _usable_auction_cache(work, code, session)
 
 
 def get_auctions(code: str, session: str, trade_date: str, start_date: str, end_date: str) -> list[AuctionItem]:
+    requested_code = requested_stock_code(code)
+    if requested_code is None:
+        return []
     actual_session = session or "open"
     actual_start, actual_end = normalize_date_range(trade_date, start_date, end_date, 30)
+
+    def fetch_range(start: str, end: str) -> pd.DataFrame:
+        frames = [_fetch_auction_day(requested_code, actual_session, day) for day in plan_days(start, end)]
+        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
     cache_df = read_cached_ranges(
         ["stocks", "quotes", "auctions"],
-        {"code": normalize_stock_code(code), "session": actual_session},
+        {"code": requested_code, "session": actual_session, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE},
         "trade_date",
         actual_start,
         actual_end,
         "day",
-        lambda start_value, end_value: pd.concat([_fetch_auction_day(code, actual_session, day) for day in plan_days(start_value, end_value)], ignore_index=True) if plan_days(start_value, end_value) else pd.DataFrame(),
+        fetch_range,
+        cache_filter=lambda frame: _usable_auction_cache(frame, requested_code, actual_session),
     )
     filtered_df = filter_frame_by_date_range(cache_df, "trade_date", actual_start, actual_end)
     if filtered_df.empty or "trade_date" not in filtered_df.columns:
