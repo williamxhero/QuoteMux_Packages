@@ -1,5 +1,7 @@
 ﻿from __future__ import annotations
 
+from math import isfinite
+
 import pandas as pd
 
 from quotemux.infra.cache.store import filter_frame_by_date_range
@@ -7,6 +9,7 @@ from platform_models import AuctionItem, BlockTradeItem, ConnectActiveTop10Item,
 from quotemux.infra.common import normalize_stock_code, stock_code_to_ts
 from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE, scoped_stock_code, scoped_stock_item_code
 from .._stock_rows import requested_stock_code, requested_stock_codes, scoped_stock_row_code
+from ._connect_rows import connect_row_code
 from .helpers import cache_trade_day, normalize_date_range, plan_days, query_frame, read_cached_once, read_cached_ranges
 from .stocks import get_auctions
 
@@ -137,10 +140,6 @@ def _fetch_connect_quota_frame(start_value: str, end_value: str) -> pd.DataFrame
 
 
 def _connect_top10_amount_columns(api_name: str, market_value: str) -> tuple[str, str, str]:
-    if api_name == "hsgt_top10" and market_value == "1":
-        return "sh_buy", "sh_sell", "sh_net_amount"
-    if api_name == "hsgt_top10" and market_value == "3":
-        return "sz_buy", "sz_sell", "sz_net_amount"
     if api_name == "ggt_top10" and market_value == "2":
         return "sh_buy", "sh_sell", "sh_net_amount"
     if api_name == "ggt_top10" and market_value == "4":
@@ -148,45 +147,55 @@ def _connect_top10_amount_columns(api_name: str, market_value: str) -> tuple[str
     return "buy", "sell", "net_amount"
 
 
-def _fetch_connect_top10_day(trade_date: str, market_label: str, api_name: str, market_value: str) -> pd.DataFrame:
-    df = query_frame(api_name, trade_date=trade_date, market_type=market_value)
-    if df.empty:
-        return df
-    work = df.copy()
-    work["trade_date"] = trade_date
-    work["market"] = market_label
-    work["code"] = work["ts_code"].astype(str).str.split(".").str[0] if "ts_code" in work.columns else ""
-    work["rank"] = work["rank"] if "rank" in work.columns else range(1, len(work) + 1)
-    buy_column, sell_column, net_column = _connect_top10_amount_columns(api_name, market_value)
-    work["buy_amount"] = work[buy_column] if buy_column in work.columns else None
-    work["sell_amount"] = work[sell_column] if sell_column in work.columns else None
-    work["net_amount"] = work[net_column] if net_column in work.columns else None
-    return work[["trade_date", "market", "code", "name", "rank", "buy_amount", "sell_amount", "net_amount"]]
+def _connect_top10_number(value: object) -> float | None:
+    if not pd.api.types.is_scalar(value) or pd.api.types.is_bool(value):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if isfinite(number) else None
+
+
+def _fetch_connect_top10_day(trade_date: str, market_label: str, api_name: str, market_value: str) -> list[ConnectActiveTop10Item]:
+    frame = query_frame(api_name, trade_date=trade_date, market_type=market_value)
+    venue = {"1": "SH", "3": "SZ", "2": "HK", "4": "HK"}[market_value]
+    buy, sell, net = _connect_top10_amount_columns(api_name, market_value)
+    candidates = []
+    for _, row in frame.iterrows():
+        raw_leg = row.get("market_type")
+        same_leg = raw_leg.strip() == market_value if isinstance(raw_leg, str) else _connect_top10_number(raw_leg) == int(market_value)
+        if cache_trade_day(row.get("trade_date")) != trade_date or not same_leg:
+            continue
+        code = connect_row_code(row, venue)
+        if not code:
+            continue
+        number = _connect_top10_number(row.get("rank"))
+        rank = int(number) if number is not None and number.is_integer() and number > 0 else None
+        name = row.get("name")
+        candidates.append(ConnectActiveTop10Item(
+            trade_date=trade_date, market=market_label, code=code,
+            name=str(name) if pd.api.types.is_scalar(name) and pd.notna(name) else "", rank=rank,
+            buy_amount=_connect_top10_number(row.get(buy)), sell_amount=_connect_top10_number(row.get(sell)),
+            net_amount=_connect_top10_number(row.get(net)),
+        ))
+    ranked = {}
+    for item in sorted(candidates, key=lambda candidate: (candidate.rank is None, candidate.rank or 0)):
+        ranked.setdefault(item.code, item)
+    return list(ranked.values())
 
 
 def get_connect_active_top10(trade_date: str, start_date: str, end_date: str, market_type: str, limit: int) -> list[ConnectActiveTop10Item]:
+    if limit <= 0 or any(value and not cache_trade_day(value) for value in (trade_date or start_date, trade_date or end_date)):
+        return []
     actual_start, actual_end = normalize_date_range(trade_date, start_date, end_date, 30)
+    days = plan_days(actual_start, actual_end)
     type_values = CONNECT_TOP10_MARKETS.get(market_type, CONNECT_TOP10_DEFAULT_MARKETS if market_type == "" else [])
     items: list[ConnectActiveTop10Item] = []
     for market_label, api_name, market_value in type_values:
-        days = plan_days(actual_start, actual_end)
-        filtered_df = pd.concat([_fetch_connect_top10_day(day, market_label, api_name, market_value) for day in days], ignore_index=True) if days else pd.DataFrame()
-        if filtered_df.empty or "trade_date" not in filtered_df.columns:
-            continue
-        for _, row in filtered_df.sort_values(["trade_date", "rank"]).head(limit).iterrows():
-            items.append(
-                ConnectActiveTop10Item(
-                    trade_date=str(row["trade_date"]),
-                    market=str(row["market"]),
-                    code=str(row["code"]),
-                    name=str(row["name"]) if pd.notna(row["name"]) else "",
-                    rank=int(row["rank"]) if pd.notna(row["rank"]) else None,
-                    buy_amount=float(row["buy_amount"]) if pd.notna(row["buy_amount"]) else None,
-                    sell_amount=float(row["sell_amount"]) if pd.notna(row["sell_amount"]) else None,
-                    net_amount=float(row["net_amount"]) if pd.notna(row["net_amount"]) else None,
-                )
-            )
-    return items[:limit]
+        for day in days:
+            items.extend(_fetch_connect_top10_day(day, market_label, api_name, market_value))
+    return sorted(items, key=lambda item: (item.trade_date, item.market, item.rank is None, item.rank or 0, item.code))[:limit]
 
 
 def _scoped_block_trade_frame(frame: pd.DataFrame, requested_code: str) -> pd.DataFrame:

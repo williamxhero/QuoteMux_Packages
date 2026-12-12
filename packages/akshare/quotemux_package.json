@@ -94,7 +94,7 @@
       "support_level": "partial",
       "handler_name": "get_news_events",
       "mergeable": true,
-      "notes": "央视市场新闻和东方财富个股新闻，作为 news_store 空结果时的实时补充"
+      "notes": "保留央视市场新闻；东方财富个股新闻按原始沪深股票参数和来源身份核验"
     },
     {
       "capability_id": "markets.indicators.main_capital_flow",
@@ -337,7 +337,8 @@
   ],
   "capability_tags": [
     "provider",
-    "http"
+    "http",
+    "markets.events.news:shsz_stock_binding_v1"
   ],
   "config_schema": [
     {

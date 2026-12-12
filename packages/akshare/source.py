@@ -1648,14 +1648,15 @@ def _market_news_events(trade_date: str, limit: int, include_content_text: bool)
     return items[:limit]
 
 
-def _stock_news_events(trade_date: str, stock_code: str, limit: int, include_content_text: bool) -> list[NewsEventItem]:
+def _stock_news_events(trade_date: str, normalized_code: str, limit: int, include_content_text: bool) -> list[NewsEventItem]:
     actual_trade_date = format_date_value(trade_date)
-    normalized_code = normalize_stock_code(stock_code)
     result = _call_ak("stock_news_em", ak.stock_news_em, symbol=normalized_code)
     if result is None or result.empty:
         return []
     items: list[NewsEventItem] = []
     for _, row in result.iterrows():
+        if not scoped_stock_row_code(row, (*STOCK_CODE_FIELDS, "symbol", "关键词"), bound_code=normalized_code):
+            continue
         announcement_time = format_datetime_value(row.get("发布时间", ""), "1m")
         row_date = format_date_value(announcement_time[:10])
         if row_date != actual_trade_date:
@@ -1707,13 +1708,19 @@ def get_news_events(
     include_content_text: bool,
 ) -> list[NewsEventItem]:
     del crawl_date, include_sources
+    code = requested_stock_code(stock_code) if isinstance(stock_code, str) else None
+    if code is None or (stock_code != "" and not code):
+        return []
     actual_trade_date = format_date_value(trade_date)
     if actual_trade_date == "":
         return []
     actual_announcement_date = format_date_value(announcement_date) if announcement_date != "" else ""
     if actual_announcement_date not in {"", actual_trade_date}:
         return []
-    items = _stock_news_events(actual_trade_date, stock_code, limit + offset, include_content_text) if stock_code != "" else _market_news_events(actual_trade_date, limit + offset, include_content_text)
+    if code:
+        items = _stock_news_events(actual_trade_date, code, limit + offset, include_content_text)
+    else:
+        items = _market_news_events(actual_trade_date, limit + offset, include_content_text)
     if event_type != "":
         items = [item for item in items if item.event_type == event_type]
     if min_importance_score is not None:

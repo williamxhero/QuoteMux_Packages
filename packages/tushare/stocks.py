@@ -10,6 +10,7 @@ from platform_models import AuctionItem, BSECodeMappingItem, HKConnectTargetItem
 from quotemux.infra.common import format_date_value, normalize_stock_code, split_csv, stock_code_to_ts
 from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE
 from .._stock_rows import AUCTION_CODE_FIELDS, STOCK_CODE_FIELDS, requested_stock_code, scoped_stock_row_code
+from ._connect_rows import connect_row_code
 from .helpers import cache_trade_day, normalize_date_range, normalize_period_range, plan_days, query_frame, read_cached_once, read_cached_ranges
 
 
@@ -451,46 +452,76 @@ def get_bse_code_mappings(old_code: str, new_code: str, status: str) -> list[BSE
     return [BSECodeMappingItem(old_code=str(row["old_code"]), new_code=str(row["new_code"]), effective_date=str(row["effective_date"]), status=str(row["status"])) for _, row in work.iterrows()]
 
 
-def _build_hk_connect_target_items(direction: str, actual_date: str) -> list[HKConnectTargetItem]:
-    type_values = ["HK_SH", "HK_SZ", "SH_HK", "SZ_HK"]
-    if direction == "northbound":
-        type_values = ["HK_SH", "HK_SZ"]
-    elif direction == "southbound":
-        type_values = ["SH_HK", "SZ_HK"]
-    items: list[HKConnectTargetItem] = []
-    for type_value in type_values:
-        cache_df = read_cached_ranges(
+_CONNECT_TARGET_LEGS = {"HK_SH": "SH", "HK_SZ": "SZ", "SH_HK": "HK", "SZ_HK": "HK"}
+_CONNECT_TARGET_DIRECTIONS = {
+    "": tuple(_CONNECT_TARGET_LEGS),
+    "north": ("HK_SH", "HK_SZ"),
+    "northbound": ("HK_SH", "HK_SZ"),
+    "south": ("SH_HK", "SZ_HK"),
+    "southbound": ("SH_HK", "SZ_HK"),
+}
+_CONNECT_TARGET_FIELDS = ("trade_date", "type", "ts_code", "name")
+
+
+def _connect_target_frame(frame: pd.DataFrame, day: str, leg: str, *, cache: bool) -> pd.DataFrame:
+    venue = _CONNECT_TARGET_LEGS[leg]
+    rows = {}
+    if cache and not set(_CONNECT_TARGET_FIELDS) <= set(frame.columns):
+        return pd.DataFrame(columns=_CONNECT_TARGET_FIELDS)
+    for _, row in frame.iterrows():
+        code = connect_row_code(row, venue)
+        if cache_trade_day(row.get("trade_date")) != day or str(row.get("type", "")).strip().upper() != leg or not code:
+            if cache:
+                return pd.DataFrame(columns=_CONNECT_TARGET_FIELDS)
+            continue
+        ts_code = f"{code}.{venue}"
+        if cache and ts_code in rows:
+            return pd.DataFrame(columns=_CONNECT_TARGET_FIELDS)
+        name = row.get("name", "")
+        rows.setdefault(ts_code, {"trade_date": day, "type": leg, "ts_code": ts_code,
+                                  "name": str(name) if pd.api.types.is_scalar(name) and pd.notna(name) else ""})
+    return pd.DataFrame(rows.values(), columns=_CONNECT_TARGET_FIELDS)
+
+
+def _build_hk_connect_target_items(legs: tuple[str, ...], actual_date: str) -> list[HKConnectTargetItem]:
+    items: dict[tuple[str, str], HKConnectTargetItem] = {}
+    matched_legs = 0
+    for leg in legs:
+        frame = read_cached_once(
             ["stocks", "reference", "hk-connect-targets"],
-            {"type": type_value},
-            "trade_date",
-            actual_date,
-            actual_date,
-            "day",
-            lambda start_value, end_value: query_frame("stock_hsgt", trade_date=start_value, type=type_value),
+            {"type": leg, "trade_date": actual_date, "market_scope": "shsz_hk_legs_v1"},
+            lambda: _connect_target_frame(query_frame("stock_hsgt", trade_date=actual_date, type=leg), actual_date, leg, cache=False),
+            cache_filter=lambda frame: _connect_target_frame(frame, actual_date, leg, cache=True),
         )
-        filtered_df = filter_frame_by_date_range(cache_df, "trade_date", actual_date, actual_date)
-        for _, row in filtered_df.iterrows():
-            item = HKConnectTargetItem(
-                code=str(row["ts_code"]).split(".")[0],
-                name=str(row["name"]) if "name" in filtered_df.columns and pd.notna(row["name"]) else "",
-                direction="northbound" if type_value in {"HK_SH", "HK_SZ"} else "southbound",
+        matched_legs += int(not frame.empty)
+        for row in frame.itertuples(index=False):
+            code = row.ts_code.partition(".")[0]
+            direction = "southbound" if _CONNECT_TARGET_LEGS[leg] == "HK" else "northbound"
+            items.setdefault((direction, code), HKConnectTargetItem(
+                code=code,
+                name=row.name,
+                direction=direction,
                 status="active",
-                effective_date=str(row["trade_date"]),
-            )
-            items.append(item)
-    return items
+                effective_date=row.trade_date,
+            ))
+    return list(items.values()) if matched_legs == len(legs) else []
 
 
 def get_hk_connect_targets(direction: str, status: str, effective_date: str) -> list[HKConnectTargetItem]:
-    query_dates = [effective_date] if effective_date else [(datetime.now() - timedelta(days=offset)).strftime("%Y%m%d") for offset in range(10)]
-    items: list[HKConnectTargetItem] = []
+    legs = _CONNECT_TARGET_DIRECTIONS.get(direction)
+    if not legs or status not in ("", "active"):
+        return []
+    if effective_date:
+        day = cache_trade_day(effective_date)
+        if not day:
+            return []
+        return _build_hk_connect_target_items(legs, day)
+    today = datetime.now().date()
+    query_dates = ((today - timedelta(days=offset)).strftime("%Y%m%d") for offset in range(10))
     for actual_date in query_dates:
-        items = _build_hk_connect_target_items(direction, actual_date)
-        if items != []:
-            break
-    if status:
-        items = [item for item in items if item.status == status]
-    return items
+        if items := _build_hk_connect_target_items(legs, actual_date):
+            return items
+    return []
 
 
 def get_company_profile(code: str) -> StockProfileItem | None:
