@@ -129,7 +129,7 @@
       "support_level": "native",
       "handler_name": "get_connect_active_top10",
       "mergeable": true,
-      "notes": ""
+      "notes": "按原始请求日期、通道和证券身份核验沪深北向与香港南向十大成交观察"
     },
     {
       "capability_id": "markets.connect.capital_flow",
@@ -563,7 +563,7 @@
       "support_level": "native",
       "handler_name": "get_hk_connect_targets",
       "mergeable": true,
-      "notes": ""
+      "notes": "按原始证券身份保留同日沪深北向和香港南向所选通道的正向观察"
     },
     {
       "capability_id": "stocks.research.reports",
@@ -590,7 +590,9 @@
   "capability_tags": [
     "provider",
     "http",
-    "tushare"
+    "tushare",
+    "markets.connect.active_top10:shsz_hk_legs_v1",
+    "stocks.reference.hk_connect_targets:shsz_hk_legs_v1"
   ],
   "config_schema": [
     {
