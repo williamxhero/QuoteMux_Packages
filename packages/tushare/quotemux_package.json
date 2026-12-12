@@ -157,7 +157,7 @@
       "support_level": "native",
       "handler_name": "get_market_capital_flow",
       "mergeable": true,
-      "notes": "Tushare moneyflow_mkt_dc 直出净额；主力流入/流出由同接口大单与超大单买卖额汇总"
+      "notes": "沪深大盘原生主力净额以元返回；主力流入和流出汇总同日 Tushare 逐股响应中已核对沪深证券身份的大单和超大单买卖额，金额统一为元"
     },
     {
       "capability_id": "markets.participants.dragon_tiger",
