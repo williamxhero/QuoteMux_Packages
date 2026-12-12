@@ -15,7 +15,7 @@ from quotemux.source_packages.instance_context import current_config_value, curr
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES, intraday_quote_cache_needs_refresh
 from platform_models import AdjFactorItem, BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, BSECodeMappingItem, ExpressItem, ForecastItem, IndexCatalogItem, IndexMemberItem, IndexQuoteItem, MarketCapitalFlowItem, NameHistoryItem, ShareholderChangeItem, StockBasicInfo, StockFinancialStatementItem, StockMarginItem, StockMoneyFlowItem, StockQuoteItem, TechnicalFactorItem, TradingCalendarItem, TradingSessionItem
 from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts, stock_market_name
-from .._stock_rows import requested_stock_codes
+from .._stock_rows import STOCK_CODE_FIELDS, requested_stock_codes, scoped_stock_row_code
 from .rate_limit import call_tushare_api
 
 import sys
@@ -2130,7 +2130,94 @@ def get_board_money_flow(board_code: str, trade_date: str, start_date: str, end_
     return items
 
 
+_MARKET_FLOW_BUY = ("buy_elg_amount", "buy_lg_amount")
+_MARKET_FLOW_SELL = ("sell_elg_amount", "sell_lg_amount")
+_MARKET_FLOW_FIELDS = ["trade_date", "market", "main_inflow", "main_outflow", "net_inflow"]
+_NATIVE_SHSZ_LABELS = {"", "ALL", "SHSZ", "SHSE,SZSE", "SSE,SZSE", "沪深", "沪深两市"}
+_STOCK_MONEY_FLOW_ROW_LIMIT = 6000
+
+
+def _market_flow_day(value: object) -> str:
+    if value is pd.NaT:
+        return ""
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
+    text = str(value).strip()
+    if re.fullmatch(r"[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2}", text) is None:
+        return ""
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        return ""
+
+
+def _native_flow_numbers(frame: pd.DataFrame, column: str) -> pd.Series:
+    if column not in frame:
+        return pd.Series(float("nan"), index=frame.index, dtype=float)
+    raw = frame[column]
+    values = pd.to_numeric(raw.mask(raw.map(pd.api.types.is_bool)), errors="coerce").astype(float)
+    return values.where(values.map(lambda value: pd.notna(value) and math.isfinite(value)))
+
+
+def _gross_direction_amount(frame: pd.DataFrame, columns: tuple[str, str]) -> pd.Series:
+    first, second = (_native_flow_numbers(frame, column) for column in columns)
+    total = first + second
+    return total.where(first.ge(0) & second.ge(0) & total.map(math.isfinite))
+
+
+def _qualified_stock_flow_code(row: pd.Series) -> str:
+    raw = row.get("ts_code")
+    if not isinstance(raw, str) or "." not in raw:
+        return ""
+    return scoped_stock_row_code(row, STOCK_CODE_FIELDS)
+
+
+def _market_stock_gross_flows(pro: object, day: str) -> tuple[float | None, float | None]:
+    fetcher = getattr(pro, "moneyflow", None)
+    if fetcher is None:
+        return None, None
+    try:
+        raw = call_tushare_api("moneyflow", fetcher, trade_date=day.replace("-", ""))
+    except Exception:
+        return None, None
+    if raw is None or raw.empty or len(raw) >= _STOCK_MONEY_FLOW_ROW_LIMIT or "trade_date" not in raw:
+        return None, None
+    selected = raw.loc[raw["trade_date"].map(_market_flow_day).eq(day)].copy()
+    selected["code_key"] = [_qualified_stock_flow_code(row) for _, row in selected.iterrows()]
+    selected = selected.loc[selected["code_key"].ne("")]
+    if selected.empty:
+        return None, None
+    shanghai = selected["code_key"].str.startswith(("5", "6", "900"))
+    if not shanghai.any() or shanghai.all():
+        return None, None
+    directions = pd.DataFrame({
+        "code_key": selected["code_key"],
+        "main_inflow": _gross_direction_amount(selected, _MARKET_FLOW_BUY),
+        "main_outflow": _gross_direction_amount(selected, _MARKET_FLOW_SELL),
+    }).drop_duplicates()
+    if directions["code_key"].duplicated().any():
+        return None, None
+
+    def whole_direction(field: str) -> float | None:
+        total = sum(float(value) for value in directions[field]) * 10_000
+        return total if math.isfinite(total) else None
+
+    return whole_direction("main_inflow"), whole_direction("main_outflow")
+
+
+def _native_shsz_market_rows(frame: pd.DataFrame) -> pd.Series:
+    usable = pd.Series(True, index=frame.index, dtype=bool)
+    for field in ("market", "exchange", "stock_market"):
+        if field in frame:
+            labels = frame[field].astype("string").fillna("").str.strip().str.upper()
+            usable &= labels.isin(_NATIVE_SHSZ_LABELS)
+    return usable
+
+
 def _fetch_market_capital_flow_frame(start_value: str, end_value: str) -> pd.DataFrame:
+    start, end = _market_flow_day(start_value), _market_flow_day(end_value)
+    if not start or not end or start > end:
+        return pd.DataFrame()
     pro = get_ts_pro()
     if pro is None:
         return pd.DataFrame()
@@ -2138,31 +2225,23 @@ def _fetch_market_capital_flow_frame(start_value: str, end_value: str) -> pd.Dat
     if fetcher is None:
         return pd.DataFrame()
     try:
-        df = call_tushare_api("moneyflow_mkt_dc", fetcher, start_date=start_value, end_date=end_value)
+        df = call_tushare_api("moneyflow_mkt_dc", fetcher, start_date=start.replace("-", ""),
+                              end_date=end.replace("-", ""))
     except Exception:
         return pd.DataFrame()
-    if df is None or df.empty:
+    if df is None or df.empty or "trade_date" not in df:
         return pd.DataFrame()
-    work = df.copy()
+    work = df.loc[_native_shsz_market_rows(df)].copy()
+    work["trade_date"] = work["trade_date"].map(_market_flow_day)
+    work = work.loc[work["trade_date"].between(start, end)]
+    work = work[["trade_date"]].assign(net_inflow=_native_flow_numbers(work, "net_amount"))
+    work = work.drop_duplicates()
     work["market"] = "all"
-    work["main_inflow"] = None
-    work["main_outflow"] = None
-    if {"buy_elg_amount", "buy_lg_amount", "sell_elg_amount", "sell_lg_amount"}.issubset(work.columns):
-        work["main_inflow"] = work["buy_elg_amount"].fillna(0) + work["buy_lg_amount"].fillna(0)
-        work["main_outflow"] = work["sell_elg_amount"].fillna(0) + work["sell_lg_amount"].fillna(0)
-    work["net_inflow"] = work["net_amount"] if "net_amount" in work.columns else None
-    if work[["main_inflow", "main_outflow"]].isna().any().any():
-        flow_frames = [_fetch_money_flow_daily_frame(day, "main") for day in sorted(work["trade_date"].astype(str).unique())]
-        flow_frames = [frame for frame in flow_frames if not frame.empty]
-        if flow_frames:
-            daily_flow = pd.concat(flow_frames, ignore_index=True)
-            if {"trade_date", "main_inflow", "main_outflow", "net_inflow"}.issubset(daily_flow.columns):
-                aggregate_flow = daily_flow.groupby("trade_date", as_index=False)[["main_inflow", "main_outflow", "net_inflow"]].sum()
-                work = work.drop(columns=["main_inflow", "main_outflow"]).merge(aggregate_flow, on="trade_date", how="left", suffixes=("", "_stock"))
-                if "net_inflow_stock" in work.columns:
-                    work["net_inflow"] = work["net_inflow"].fillna(work["net_inflow_stock"])
-                    work = work.drop(columns=["net_inflow_stock"])
-    return work[["trade_date", "market", "main_inflow", "main_outflow", "net_inflow"]]
+    work = work.loc[~work["trade_date"].duplicated(keep=False)].reset_index(drop=True)
+    # moneyflow_mkt_dc exposes net balances by band. Gross directions come from moneyflow only.
+    totals = [_market_stock_gross_flows(pro, day) for day in work["trade_date"]]
+    work[["main_inflow", "main_outflow"]] = pd.DataFrame(totals, index=work.index, columns=["main_inflow", "main_outflow"])
+    return work[_MARKET_FLOW_FIELDS].dropna(subset=["main_inflow", "main_outflow", "net_inflow"], how="all")
 
 
 def _market_capital_flow_cache_needs_fetch(cache_df: pd.DataFrame, start_value: str, end_value: str) -> bool:
@@ -2171,6 +2250,22 @@ def _market_capital_flow_cache_needs_fetch(cache_df: pd.DataFrame, start_value: 
     if filtered_df.empty or not required_columns.issubset(filtered_df.columns):
         return True
     return bool(filtered_df[["main_inflow", "main_outflow", "net_inflow"]].isna().any().any())
+
+
+def _usable_market_flow_cache(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty or not set(_MARKET_FLOW_FIELDS).issubset(frame.columns):
+        return pd.DataFrame()
+    cached = frame[_MARKET_FLOW_FIELDS].copy()
+    cached["trade_date"] = cached["trade_date"].map(_market_flow_day)
+    has_market_scope = cached["market"].eq("all").fillna(False) & _native_shsz_market_rows(frame)
+    bad_dates = cached.loc[~has_market_scope, "trade_date"]
+    cached = cached.loc[cached["trade_date"].ne("") & ~cached["trade_date"].isin(bad_dates)].copy()
+    for field in _MARKET_FLOW_FIELDS[2:]:
+        cached[field] = _native_flow_numbers(cached, field)
+        if field != "net_inflow":
+            cached[field] = cached[field].where(cached[field].ge(0))
+    cached = cached.drop_duplicates()
+    return cached.loc[~cached["trade_date"].duplicated(keep=False)]
 
 
 def get_market_capital_flow(trade_date: str, start_date: str, end_date: str) -> list[MarketCapitalFlowItem]:
@@ -2183,8 +2278,11 @@ def get_market_capital_flow(trade_date: str, start_date: str, end_date: str) -> 
         actual_start = actual_end
     elif not actual_end:
         actual_end = actual_start
-    cache_path = build_cache_path("tushare", ["markets", "indicators", "main-capital-flow"], {"market": "all"})
-    cache_df = read_cache_frame(cache_path)
+    actual_start, actual_end = _market_flow_day(actual_start), _market_flow_day(actual_end)
+    if not actual_start or not actual_end or actual_start > actual_end:
+        return []
+    cache_path = build_cache_path("tushare", ["markets", "indicators", "main-capital-flow"], {"market": "shsz-v1"})
+    cache_df = _usable_market_flow_cache(read_cache_frame(cache_path))
     missing_ranges = plan_missing_ranges(cache_df, "trade_date", actual_start, actual_end, "day")
     fetched_frames: list[pd.DataFrame] = []
     for missing_start, missing_end in missing_ranges:
@@ -2200,7 +2298,8 @@ def get_market_capital_flow(trade_date: str, start_date: str, end_date: str) -> 
         if not fetched_df.empty:
             fetched_frames.append(fetched_df)
     if fetched_frames:
-        merged_cache = merge_cache_frame(cache_df, pd.concat(fetched_frames, ignore_index=True), ["trade_date", "market"], ["trade_date"])
+        fetched = _usable_market_flow_cache(pd.concat(fetched_frames, ignore_index=True))
+        merged_cache = merge_cache_frame(cache_df, fetched, ["trade_date", "market"], ["trade_date"])
         write_cache_frame(cache_path, merged_cache)
         cache_df = merged_cache
     filtered_df = filter_frame_by_date_range(cache_df, "trade_date", actual_start, actual_end)
