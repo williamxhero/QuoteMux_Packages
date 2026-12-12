@@ -12,6 +12,9 @@ from platform_models import BoardMoneyFlowItem, BoardQuoteItem
 from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE, stock_market_condition
 
 
+CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION = 1
+
+
 class ConceptDailyCoverage(TypedDict):
     trade_date: str
     concept_id: str
@@ -77,18 +80,37 @@ _QUOTE_INPUTS_SQL = """
     where d.is_suspended is distinct from true and d.is_st is distinct from true
 """
 
-_MONEY_FLOW_INPUTS_SQL = """
-    select m.*, (m.is_open is true and f.code is not null) as observed,
-           case when abs(f.main_inflow) < 'Infinity'::float8 then f.main_inflow end as inflow,
-           case when abs(f.main_outflow) < 'Infinity'::float8 then f.main_outflow end as outflow,
-           case when abs(f.net_inflow) < 'Infinity'::float8 then f.net_inflow end as net_inflow
-    from member_days m
-    left join fact.stock_daily_1d d
-      on m.is_open is true and (d.market, d.code, d.trade_date) = (m.market, m.code, m.trade_date)
-    left join fact.stock_money_flow_daily f
-      on m.is_open is true and (f.market, f.code, f.trade_date) = (m.market, m.code, m.trade_date)
-    where d.is_suspended is distinct from true
-"""
+def _money_flow_inputs_sql(start_date: str, end_date: str) -> str:
+    from .source import _FORMAL_FINANCE_DAY, _formal_finance_readable_sql
+
+    readable = _formal_finance_readable_sql(start_date, end_date)
+    return f"""
+        money_member_days as (
+            select m.*
+            from member_days m
+            left join fact.stock_daily_1d d
+              on m.is_open is true and (d.market, d.code, d.trade_date) = (m.market, m.code, m.trade_date)
+            where d.is_suspended is distinct from true
+        ),
+        finance_review as materialized (
+            select coalesce({readable}, false) as readable
+            where exists (
+                select from money_member_days
+                where trade_date = date '{_FORMAL_FINANCE_DAY}' and is_open is true
+            )
+        ),
+        inputs as (
+            select m.*, (m.is_open is true and f.code is not null) as observed,
+                   case when abs(f.main_inflow) < 'Infinity'::float8 then f.main_inflow end as inflow,
+                   case when abs(f.main_outflow) < 'Infinity'::float8 then f.main_outflow end as outflow,
+                   case when abs(f.net_inflow) < 'Infinity'::float8 then f.net_inflow end as net_inflow
+            from money_member_days m
+            left join finance_review on m.trade_date = date '{_FORMAL_FINANCE_DAY}'
+            left join fact.stock_money_flow_daily f
+              on m.is_open is true and (f.market, f.code, f.trade_date) = (m.market, m.code, m.trade_date)
+             and (m.trade_date <> date '{_FORMAL_FINANCE_DAY}' or finance_review.readable is true)
+        )
+    """
 
 _QUOTE_TOTALS_SQL = """
     sum(volume) filter (where close is not null and amount is not null) as volume,
@@ -129,7 +151,7 @@ def _read_report_frame(
 ) -> pd.DataFrame:
     from quotemux.infra.db.client import query_dataframe
 
-    inputs_sql = _MONEY_FLOW_INPUTS_SQL if money_flow else _QUOTE_INPUTS_SQL
+    inputs_sql = _money_flow_inputs_sql(params[1], params[2]) if money_flow else f"inputs as ({_QUOTE_INPUTS_SQL})"
     totals_sql = _MONEY_FLOW_TOTALS_SQL if money_flow else _QUOTE_TOTALS_SQL
     fields = (
         ("inflow", "net_inflow", "outflow")
@@ -143,7 +165,7 @@ def _read_report_frame(
     frame = query_dataframe(
         f"""
         {_CONCEPT_MEMBER_DAYS_SQL},
-        inputs as ({inputs_sql}),
+        {inputs_sql},
         summaries as (
             select trade_date::text as trade_date, concept_id, name,
                    count(*) as expected_members,
