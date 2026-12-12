@@ -21,7 +21,7 @@ try:
 except Exception:
     curl_requests = None
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 import hashlib
 from io import StringIO
@@ -48,7 +48,7 @@ from quotemux.infra.common import add_quote_metrics, aggregate_ohlc, build_time_
 from quotemux.runtime_core.quality import build_akshare_index_symbol, calibrate_quote_units
 from quotemux.infra.provider_runtime.core import call_provider_api
 from platform_models import AdjFactorItem, AuctionItem, BlockTradeItem, BoardCatalogItem, BoardCategoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, ConnectCapitalFlowItem, DisclosureDateItem, DividendItem, DragonTigerInstitutionItem, DragonTigerItem, ExpressItem, ForecastItem, HKConnectHoldingItem, HotMoneyDetailItem, IndexMemberItem, IndexQuoteItem, LimitOrderAmountItem, MainBusinessItem, MarketCapitalFlowItem, NewsEventItem, PledgeDetailItem, PledgeStatItem, RankingResearchReportItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockFinanceIndicatorItem, StockFinancialStatementItem, StockMoneyFlowItem, StockProfileItem, StockQuoteItem, SurveyItem, TradingCalendarItem, UnlockScheduleItem
-from .._stock_rows import requested_stock_code, scoped_stock_row_code
+from .._stock_rows import STOCK_CODE_FIELDS, requested_stock_code, scoped_stock_row_code
 
 
 DEFAULT_LOOKBACK_DAYS = 30
@@ -1387,22 +1387,57 @@ def get_dragon_tiger_institutions(trade_date: str, start_date: str, end_date: st
     return sorted(items, key=lambda item: (item.trade_date, item.code))[:limit]
 
 
+_HOT_MONEY_STOCK_NAMES = ("股票名称", "名称", "鍚嶇О", "证券名称", "SECURITY_NAME_ABBR")
+_HOT_MONEY_CODE_FIELDS = (*STOCK_CODE_FIELDS, "SECUCODE")
+_HOT_MONEY_DATE_FIELDS = ("上榜日", "上榜日期", "交易日期", "TRADE_DATE")
+
+
+def _hot_money_text(row: pd.Series, fields: tuple[str, ...]) -> str:
+    values = (_text_value(row.get(field)).strip() for field in fields)
+    return next((value for value in values if value), "")
+
+
+def _hot_money_day(value: object) -> str:
+    if isinstance(value, date):
+        return format_date_value(value)
+    text = _text_value(value).strip()
+    try:
+        day = date.fromisoformat(text).isoformat()
+    except ValueError:
+        return ""
+    return day if text in {day, day.replace("-", "")} else ""
+
+
+def _hot_money_lookup(detail_frame: pd.DataFrame) -> tuple[dict[tuple[str, str], set[str]], set[str], bool]:
+    """Bind a reported stock name to original codes without guessing between listings."""
+    dated = any(field in detail_frame.columns for field in _HOT_MONEY_DATE_FIELDS)
+    by_day_and_name: dict[tuple[str, str], set[str]] = {}
+    unplaced: set[str] = set()
+    for _, row in detail_frame.iterrows():
+        stock_name = _hot_money_text(row, _HOT_MONEY_STOCK_NAMES)
+        if not stock_name:
+            continue
+        raw_dates = (row.get(field) for field in _HOT_MONEY_DATE_FIELDS)
+        dates = {_hot_money_day(value) for value in raw_dates if _text_value(value).strip()}
+        if dated and (len(dates) != 1 or "" in dates):
+            unplaced.add(stock_name)
+            continue
+        day = next(iter(dates), "")
+        code = scoped_stock_row_code(row, _HOT_MONEY_CODE_FIELDS)
+        by_day_and_name.setdefault((day, stock_name), set()).add(code)
+    return by_day_and_name, unplaced, dated
+
+
 def get_hot_money_details(trade_date: str, start_date: str, end_date: str, name: str, limit: int) -> list[HotMoneyDetailItem]:
     actual_start, actual_end = _date_window(trade_date, start_date, end_date, 30)
     active_frame = _call_ak("stock_lhb_hyyyb_em", ak.stock_lhb_hyyyb_em, start_date=actual_start.replace("-", ""), end_date=actual_end.replace("-", ""))
     if active_frame is None or active_frame.empty:
         return []
     detail_frame = _call_ak("stock_lhb_detail_em", ak.stock_lhb_detail_em, start_date=actual_start.replace("-", ""), end_date=actual_end.replace("-", ""))
-    stock_code_by_name: dict[str, str] = {}
-    if detail_frame is not None and not detail_frame.empty and "名称" in detail_frame.columns and "代码" in detail_frame.columns:
-        for _, detail_row in detail_frame.iterrows():
-            stock_name = str(detail_row.get("名称", ""))
-            stock_code = normalize_stock_code(str(detail_row.get("代码", "")))
-            if stock_name != "" and stock_code != "":
-                stock_code_by_name[stock_name] = stock_code
+    stock_codes, unplaced_names, dated_lookup = _hot_money_lookup(detail_frame if detail_frame is not None else pd.DataFrame())
     work = active_frame.copy()
     if "上榜日" in work.columns:
-        work["上榜日"] = pd.to_datetime(work["上榜日"], errors="coerce")
+        work["上榜日"] = work["上榜日"].map(_hot_money_day)
     if "总买卖净额" in work.columns:
         work["总买卖净额"] = pd.to_numeric(work["总买卖净额"], errors="coerce")
     sort_columns = [column for column in ("上榜日", "总买卖净额") if column in work.columns]
@@ -1413,34 +1448,40 @@ def get_hot_money_details(trade_date: str, start_date: str, end_date: str, name:
     collected: list[HotMoneyDetailItem] = []
     seen: set[tuple[str, str, str]] = set()
     max_departments = min(max(limit, 6), 12)
-    for _, active_row in work.head(max_departments).iterrows():
-        row_date = format_date_value(active_row.get("上榜日", ""))
+    departments = work.head(max_departments)
+    for _, active_row in departments.iterrows():
+        row_date = _hot_money_day(active_row.get("上榜日", ""))
         department_name = str(active_row.get("营业部名称", ""))
-        if name and name not in department_name:
+        if not _date_in_window(row_date, actual_start, actual_end) or (name and name not in department_name):
             continue
         buy_stock_text = str(active_row.get("买入股票", ""))
         stock_names = [item for item in buy_stock_text.split(" ") if item != ""]
         for stock_name in stock_names:
-            row_code = stock_code_by_name.get(stock_name, "")
+            candidates = stock_codes.get((row_date if dated_lookup else "", stock_name), set())
+            if stock_name in unplaced_names or len(candidates) != 1:
+                continue
+            row_code, = candidates
             if row_code == "":
                 continue
             fallback_items.append(HotMoneyDetailItem(trade_date=row_date, name=department_name, code=row_code, stock_name=stock_name))
 
-    for _, active_row in work.head(max_departments).iterrows():
-        department_code = str(active_row.get("营业部代码", ""))
+    for _, active_row in departments.iterrows():
+        department_code = _hot_money_text(active_row, ("营业部代码", "OPERATEDEPT_CODE"))
         if department_code == "":
             continue
         detail_frame = _call_ak("stock_lhb_yyb_detail_em", ak.stock_lhb_yyb_detail_em, symbol=department_code)
         if detail_frame is None or detail_frame.empty:
             continue
         for _, row in detail_frame.iterrows():
-            row_date = format_date_value(row.get("交易日期", ""))
+            row_date = _hot_money_day(_column_value(row, ("交易日期", "TRADE_DATE")))
             if not _date_in_window(row_date, actual_start, actual_end):
                 continue
             department_name = str(row.get("营业部名称", ""))
             if name and name not in department_name:
                 continue
-            row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+            row_code = scoped_stock_row_code(row, _HOT_MONEY_CODE_FIELDS)
+            if not row_code:
+                continue
             key = (row_date, department_name, row_code)
             if key in seen:
                 continue
@@ -1450,7 +1491,7 @@ def get_hot_money_details(trade_date: str, start_date: str, end_date: str, name:
                     trade_date=row_date,
                     name=department_name,
                     code=row_code,
-                    stock_name=_row_text_by_columns(row, ("名称", "鍚嶇О")),
+                    stock_name=_hot_money_text(row, _HOT_MONEY_STOCK_NAMES),
                     buy_amount=_float_value(row.get("买入金额")),
                     sell_amount=_float_value(row.get("卖出金额")),
                     net_amount=_float_value(row.get("净额")),

@@ -261,7 +261,7 @@ def get_block_trades(trade_date: str, start_date: str, end_date: str, code: str,
     ]
 
 
-def _scoped_dragon_tiger_frame(frame: pd.DataFrame, requested_code: str) -> pd.DataFrame:
+def _scoped_stock_event_frame(frame: pd.DataFrame, requested_code: str = "") -> pd.DataFrame:
     if frame.empty:
         return frame
     codes = frame.apply(scoped_stock_row_code, axis=1)
@@ -269,10 +269,11 @@ def _scoped_dragon_tiger_frame(frame: pd.DataFrame, requested_code: str) -> pd.D
     return frame.loc[in_scope].assign(code=codes.loc[in_scope])
 
 
-_DRAGON_TIGER_AMOUNTS = ("buy_amount", "sell_amount", "net_amount")
-_DRAGON_TIGER_IDENTITY = ("trade_date", "code", "name")
-_DRAGON_TIGER_FIELDS = (*_DRAGON_TIGER_IDENTITY, "reason", *_DRAGON_TIGER_AMOUNTS)
-_DRAGON_TIGER_INST_FIELDS = (*_DRAGON_TIGER_IDENTITY, *_DRAGON_TIGER_AMOUNTS, "institution_count")
+_STOCK_EVENT_AMOUNTS = ("buy_amount", "sell_amount", "net_amount")
+_STOCK_EVENT_IDENTITY = ("trade_date", "code", "name")
+_DRAGON_TIGER_FIELDS = (*_STOCK_EVENT_IDENTITY, "reason", *_STOCK_EVENT_AMOUNTS)
+_DRAGON_TIGER_INST_FIELDS = (*_STOCK_EVENT_IDENTITY, *_STOCK_EVENT_AMOUNTS, "institution_count")
+_HOT_MONEY_DETAIL_FIELDS = (*_STOCK_EVENT_IDENTITY, "stock_name", *_STOCK_EVENT_AMOUNTS)
 
 
 def _cache_trade_day(value: object) -> str:
@@ -287,8 +288,8 @@ def _cache_trade_day(value: object) -> str:
     return day if str(value).strip() in {day, iso_day} else ""
 
 
-def _usable_dragon_tiger_cache(
-    frame: pd.DataFrame, requested_code: str, fields: tuple[str, ...],
+def _usable_stock_event_cache(
+    frame: pd.DataFrame, fields: tuple[str, ...], text_fields: tuple[str, ...], requested_code: str = "",
 ) -> pd.DataFrame:
     if frame.empty or not frame.columns.is_unique or not set(fields).issubset(frame.columns):
         return pd.DataFrame(columns=fields)
@@ -299,12 +300,11 @@ def _usable_dragon_tiger_cache(
         return pd.DataFrame(columns=fields)
     codes = frame.apply(scoped_stock_row_code, axis=1)
     valid = (codes == requested_code) if requested_code else (codes != "")
-    text_fields = ("name", "reason") if "reason" in fields else ("name",)
     for field in text_fields:
         valid &= frame[field].isna() | frame[field].map(lambda value: isinstance(value, str))
 
     projected = {"trade_date": days, "code": codes}
-    numeric_fields = _DRAGON_TIGER_AMOUNTS + (("institution_count",) if "institution_count" in fields else ())
+    numeric_fields = _STOCK_EVENT_AMOUNTS + (("institution_count",) if "institution_count" in fields else ())
     for field in numeric_fields:
         raw = frame[field]
         number = pd.to_numeric(raw, errors="coerce")
@@ -324,7 +324,7 @@ def _fetch_dragon_tiger_frame(start_value: str, end_value: str, code: str) -> pd
     kwargs: dict[str, object] = {"start_date": start_value, "end_date": end_value}
     if code:
         kwargs["ts_code"] = stock_code_to_ts(code)
-    work = _scoped_dragon_tiger_frame(query_frame("top_list", **kwargs), code)
+    work = _scoped_stock_event_frame(query_frame("top_list", **kwargs), code)
     if work.empty:
         return work
     work["trade_date"] = work["trade_date"].astype(str)
@@ -352,7 +352,7 @@ def get_dragon_tiger(trade_date: str, start_date: str, end_date: str, code: str,
         "day",
         lambda start_value, end_value: _fetch_dragon_tiger_frame(start_value, end_value, requested_code),
         extra_key_columns=("reason",),
-        cache_filter=lambda frame: _usable_dragon_tiger_cache(frame, requested_code, _DRAGON_TIGER_FIELDS),
+        cache_filter=lambda frame: _usable_stock_event_cache(frame, _DRAGON_TIGER_FIELDS, ("name", "reason"), requested_code),
     )
     filtered_df = filter_frame_by_date_range(cache_df, "trade_date", actual_start, actual_end)
     if filtered_df.empty or "trade_date" not in filtered_df.columns:
@@ -375,7 +375,7 @@ def _fetch_dragon_tiger_inst_frame(start_value: str, end_value: str, code: str) 
     kwargs: dict[str, object] = {"start_date": start_value, "end_date": end_value}
     if code:
         kwargs["ts_code"] = stock_code_to_ts(code)
-    work = _scoped_dragon_tiger_frame(query_frame("top_inst", **kwargs), code)
+    work = _scoped_stock_event_frame(query_frame("top_inst", **kwargs), code)
     if work.empty:
         return work
     work["trade_date"] = work["trade_date"].astype(str)
@@ -403,7 +403,7 @@ def get_dragon_tiger_institutions(trade_date: str, start_date: str, end_date: st
         "day",
         lambda start_value, end_value: _fetch_dragon_tiger_inst_frame(start_value, end_value, requested_code),
         extra_key_columns=("exalter", "side", "reason", "buy_amount", "sell_amount", "net_amount"),
-        cache_filter=lambda frame: _usable_dragon_tiger_cache(frame, requested_code, _DRAGON_TIGER_INST_FIELDS),
+        cache_filter=lambda frame: _usable_stock_event_cache(frame, _DRAGON_TIGER_INST_FIELDS, ("name",), requested_code),
     )
     filtered_df = filter_frame_by_date_range(cache_df, "trade_date", actual_start, actual_end)
     if filtered_df.empty or "trade_date" not in filtered_df.columns:
@@ -440,33 +440,56 @@ def get_hot_money_profiles(name: str) -> list[HotMoneyProfileItem]:
     ]
 
 
+def _hot_money_source_text(row: pd.Series, fields: tuple[str, ...]) -> str:
+    for field in fields:
+        value = row.get(field)
+        if pd.notna(value) and str(value).strip():
+            return str(value)
+    return ""
+
+
+def _fetch_hot_money_detail_frame(start_value: str, end_value: str) -> pd.DataFrame:
+    work = _scoped_stock_event_frame(query_frame("hm_detail", start_date=start_value, end_date=end_value))
+    if work.empty or "trade_date" not in work or not {"hm_name", "name"}.intersection(work.columns):
+        return pd.DataFrame(columns=_HOT_MONEY_DETAIL_FIELDS)
+    work["name"] = work.apply(lambda row: _hot_money_source_text(row, ("hm_name", "name")), axis=1)
+    work["stock_name"] = work.apply(lambda row: _hot_money_source_text(row, ("ts_name", "stock_name")), axis=1)
+    for field in _STOCK_EVENT_AMOUNTS:
+        if field not in work:
+            work[field] = None
+    projected = _usable_stock_event_cache(work[list(_HOT_MONEY_DETAIL_FIELDS)], _HOT_MONEY_DETAIL_FIELDS, ("name", "stock_name"))
+    return filter_frame_by_date_range(projected, "trade_date", start_value, end_value)
+
+
 def get_hot_money_details(trade_date: str, start_date: str, end_date: str, name: str, limit: int) -> list[HotMoneyDetailItem]:
     actual_start, actual_end = normalize_date_range(trade_date, start_date, end_date, 30)
     cache_df = read_cached_ranges(
         ["markets", "participants", "hot-money-details"],
-        {"scope": "all"},
+        {"scope": "all", "market_scope": STOCK_FINANCIAL_MARKET_SCOPE},
         "trade_date",
         actual_start,
         actual_end,
         "day",
-        lambda start_value, end_value: query_frame("hm_detail", start_date=start_value, end_date=end_value),
+        _fetch_hot_money_detail_frame,
+        extra_key_columns=("name", "code", *_STOCK_EVENT_AMOUNTS),
+        cache_filter=lambda frame: _usable_stock_event_cache(frame, _HOT_MONEY_DETAIL_FIELDS, ("name", "stock_name")),
     )
     if cache_df.empty:
         return []
     filtered_df = filter_frame_by_date_range(cache_df, "trade_date", actual_start, actual_end)
     if filtered_df.empty or "trade_date" not in filtered_df.columns or "name" not in filtered_df.columns:
         return []
-    if name and "name" in filtered_df.columns:
-        filtered_df = filtered_df[filtered_df["name"].astype(str).str.contains(name, na=False)]
+    if name:
+        filtered_df = filtered_df[filtered_df["name"].str.contains(name, regex=False, na=False)]
     return [
         HotMoneyDetailItem(
             trade_date=str(row["trade_date"]),
-            name=str(row["name"]) if "name" in filtered_df.columns and pd.notna(row["name"]) else "",
-            code=str(row["ts_code"]).split(".")[0] if "ts_code" in filtered_df.columns and pd.notna(row["ts_code"]) else "",
-            stock_name=str(row["stock_name"]) if "stock_name" in filtered_df.columns and pd.notna(row["stock_name"]) else "",
-            buy_amount=float(row["buy_amount"]) if "buy_amount" in filtered_df.columns and pd.notna(row["buy_amount"]) else None,
-            sell_amount=float(row["sell_amount"]) if "sell_amount" in filtered_df.columns and pd.notna(row["sell_amount"]) else None,
-            net_amount=float(row["net_amount"]) if "net_amount" in filtered_df.columns and pd.notna(row["net_amount"]) else None,
+            name=str(row["name"]) if pd.notna(row["name"]) else "",
+            code=str(row["code"]),
+            stock_name=str(row["stock_name"]) if pd.notna(row["stock_name"]) else "",
+            buy_amount=float(row["buy_amount"]) if pd.notna(row["buy_amount"]) else None,
+            sell_amount=float(row["sell_amount"]) if pd.notna(row["sell_amount"]) else None,
+            net_amount=float(row["net_amount"]) if pd.notna(row["net_amount"]) else None,
         )
         for _, row in filtered_df.sort_values(["trade_date", "name"]).head(limit).iterrows()
     ]
