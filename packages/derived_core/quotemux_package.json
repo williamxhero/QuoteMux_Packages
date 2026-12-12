@@ -95,6 +95,20 @@
       "handler_name": "get_concept_daily_money_flow_snapshot",
       "mergeable": true,
       "notes": "基于本地板块成员和个股资金流派生板块资金流快照。股票范围限沪深。"
+    },
+    {
+      "capability_id": "concepts.quotes.daily.shsz_report",
+      "support_level": "derived",
+      "handler_name": "get_shsz_concept_daily_report",
+      "mergeable": false,
+      "notes": "基于交易日有效的沪深概念成员及同日日线派生概念行情和覆盖证据。"
+    },
+    {
+      "capability_id": "concepts.indicators.money_flow.shsz_report",
+      "support_level": "derived",
+      "handler_name": "get_shsz_concept_money_flow_report",
+      "mergeable": false,
+      "notes": "基于交易日有效的沪深概念成员及同日资金流事实派生概念资金流和覆盖证据。"
     }
   ],
   "capability_tags": [
@@ -114,6 +128,8 @@
     "get_industry_board_quotes": "quotemux_packages.derived_core.source:get_industry_board_quotes",
     "get_concept_members": "quotemux_packages.derived_core.source:get_concept_members",
     "get_concept_quotes": "quotemux_packages.derived_core.source:get_concept_quotes",
+    "get_shsz_concept_daily_report": "quotemux_packages.derived_core.concept_reports:get_shsz_concept_daily_report",
+    "get_shsz_concept_money_flow_report": "quotemux_packages.derived_core.concept_reports:get_shsz_concept_money_flow_report",
     "get_next_trading_days": "quotemux_packages.derived_core.source:get_next_trading_days",
     "get_previous_trading_days": "quotemux_packages.derived_core.source:get_previous_trading_days",
     "get_shareholder_changes": "quotemux_packages.derived_core.source:get_shareholder_changes",
