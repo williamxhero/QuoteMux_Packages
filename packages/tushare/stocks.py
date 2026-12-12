@@ -9,7 +9,7 @@ from quotemux.infra.cache.store import build_cache_path, filter_frame_by_date_ra
 from platform_models import AuctionItem, BSECodeMappingItem, HKConnectTargetItem, ManagementRewardItem, NineTurnItem, RankingBrokerPickItem, RankingResearchReportItem, ResearchReportItem, StockAHComparisonItem, StockArchiveItem, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinanceIndicatorItem, StockManagerItem, StockPremarketItem, StockProfileItem, StockRiskFlagItem, SurveyItem
 from quotemux.infra.common import format_date_value, normalize_stock_code, split_csv, stock_code_to_ts
 from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE
-from .._stock_rows import AUCTION_CODE_FIELDS, requested_stock_code, scoped_stock_row_code
+from .._stock_rows import AUCTION_CODE_FIELDS, STOCK_CODE_FIELDS, requested_stock_code, scoped_stock_row_code
 from .helpers import cache_trade_day, normalize_date_range, normalize_period_range, plan_days, query_frame, read_cached_once, read_cached_ranges
 
 
@@ -548,32 +548,50 @@ def get_management_rewards(code: str, start_date: str, end_date: str) -> list[Ma
     ]
 
 
+def _scoped_research_rows(frame: pd.DataFrame, code: str = "") -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    work = frame.copy()
+    work["code"] = [scoped_stock_row_code(row, STOCK_CODE_FIELDS, bound_code=code) for _, row in work.iterrows()]
+    return work.loc[work["code"].ne("")].copy()
+
+
 def _fetch_report_frame(start_value: str, end_value: str, code: str) -> pd.DataFrame:
     kwargs: dict[str, object] = {"start_date": start_value, "end_date": end_value}
     if code:
         kwargs["ts_code"] = stock_code_to_ts(code)
-    df = query_frame("report_rc", **kwargs)
-    if df.empty:
-        return df
-    work = df.copy()
-    work["code"] = work["ts_code"].astype(str).str.split(".").str[0] if "ts_code" in work.columns else normalize_stock_code(code)
-    work["report_date"] = work["report_date"].astype(str) if "report_date" in work.columns else ""
+    work = _scoped_research_rows(query_frame("report_rc", **kwargs), code)
+    if work.empty:
+        return work
+    if "report_date" not in work:
+        return work.iloc[:0]
+    work["report_date"] = work["report_date"].map(cache_trade_day)
+    work = work.loc[work["report_date"].between(cache_trade_day(start_value), cache_trade_day(end_value))].copy()
     work["institution"] = work["org_name"] if "org_name" in work.columns else ""
     work["analyst"] = work["author_name"] if "author_name" in work.columns else ""
     work["name"] = work["name"] if "name" in work.columns else ""
     if "target_price" not in work.columns:
         work["target_price"] = None
-    if "title" not in work.columns:
+    if "report_title" in work:
+        legacy_title = work["title"] if "title" in work else ""
+        title = work["report_title"].astype("string")
+        work["title"] = title.where(title.notna() & title.str.strip().ne(""), legacy_title)
+    elif "title" not in work:
         work["title"] = ""
-    return work[["code", "report_date", "name", "institution", "analyst", "rating", "target_price", "title"]]
+    if "rating" not in work.columns:
+        work["rating"] = ""
+    identities = (*STOCK_CODE_FIELDS, "exchange", "stock_market", "market", "交易所", "所属交易所", "市场", "所属市场")
+    retained = [field for field in identities if field != "code" and field in work]
+    return work[["code", "report_date", "name", "institution", "analyst", "rating", "target_price", "title", *retained]]
 
 
 def _stock_name_map() -> dict[str, str]:
     frames: list[pd.DataFrame] = []
     for status in ("L", "D", "P"):
         frame = read_cache_frame(build_cache_path("tushare", ["stocks", "catalog"], {"status": status}))
-        if not frame.empty and "code" in frame.columns and "name" in frame.columns:
-            frames.append(frame[["code", "name"]])
+        if not frame.empty and "name" in frame.columns:
+            scoped = _scoped_research_rows(frame)
+            frames.append(scoped[["code", "name"]])
     if frames == []:
         return {}
     work = pd.concat(frames, ignore_index=True).dropna(subset=["code"]).drop_duplicates(subset=["code"], keep="last")
@@ -581,21 +599,24 @@ def _stock_name_map() -> dict[str, str]:
 
 
 def get_research_reports(code: str, report_date: str, start_date: str, end_date: str) -> list[ResearchReportItem]:
+    requested_code = requested_stock_code(code)
+    if requested_code is None:
+        return []
     actual_start, actual_end = normalize_date_range(report_date, start_date, end_date, 365)
     cache_df = read_cached_ranges(
         ["stocks", "research", "reports"],
-        {"code": normalize_stock_code(code) or "all"},
+        {"code": requested_code or "all", "market_scope": STOCK_FINANCIAL_MARKET_SCOPE},
         "report_date",
         actual_start,
         actual_end,
         "day",
-        lambda start_value, end_value: _fetch_report_frame(start_value, end_value, code),
+        lambda start_value, end_value: _fetch_report_frame(start_value, end_value, requested_code),
+        extra_key_columns=("institution", "analyst", "title"),
+        cache_filter=lambda frame: _scoped_research_rows(frame, requested_code),
     )
     filtered_df = filter_frame_by_date_range(cache_df, "report_date", actual_start, actual_end)
     if filtered_df.empty or "report_date" not in filtered_df.columns:
         return []
-    if code:
-        filtered_df = filtered_df[filtered_df["code"] == normalize_stock_code(code)]
     return [
         ResearchReportItem(
             code=str(row["code"]),
@@ -611,6 +632,8 @@ def get_research_reports(code: str, report_date: str, start_date: str, end_date:
 
 
 def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, limit: int) -> list[RankingResearchReportItem]:
+    if limit <= 0:
+        return []
     stock_names = _stock_name_map()
     return [
         RankingResearchReportItem(
@@ -627,16 +650,36 @@ def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, l
 
 
 def get_rank_broker_monthly_picks(trade_month: str, limit: int) -> list[RankingBrokerPickItem]:
+    if limit <= 0:
+        return []
     actual_month = trade_month.replace("-", "") if trade_month else datetime.now().strftime("%Y%m")
-    cache_df = read_cached_once(["rankings", "research", "broker-monthly-picks"], {"trade_month": actual_month}, lambda: query_frame("broker_recommend", month=actual_month))
+
+    def scoped_month(frame: pd.DataFrame) -> pd.DataFrame:
+        rows = _scoped_research_rows(frame)
+        if "month" not in rows:
+            return rows
+        months = rows["month"].astype("string").str.strip()
+        iso_month = f"{actual_month[:4]}-{actual_month[4:]}"
+        return rows.loc[months.isin((actual_month, iso_month))]
+
+    cache_df = read_cached_once(
+        ["rankings", "research", "broker-monthly-picks"],
+        {"trade_month": actual_month, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE},
+        lambda: query_frame("broker_recommend", month=actual_month),
+        cache_filter=scoped_month,
+    )
     if cache_df.empty:
         return []
+    if "name" not in cache_df:
+        cache_df = cache_df.assign(name="")
+    fields = [field for field in ("code", "name", "broker", "rating", "recommend_count") if field in cache_df]
+    ranked = cache_df.drop_duplicates(subset=fields).sort_values("name", kind="stable").head(limit)
     items: list[RankingBrokerPickItem] = []
-    for index, (_, row) in enumerate(cache_df.sort_values("name").head(limit).iterrows(), start=1):
+    for index, (_, row) in enumerate(ranked.iterrows(), start=1):
         items.append(
             RankingBrokerPickItem(
                 trade_month=actual_month,
-                code=str(row["ts_code"]).split(".")[0] if "ts_code" in cache_df.columns and pd.notna(row["ts_code"]) else "",
+                code=str(row["code"]),
                 name=str(row["name"]) if "name" in cache_df.columns and pd.notna(row["name"]) else "",
                 institution=str(row["broker"]) if "broker" in cache_df.columns and pd.notna(row["broker"]) else "",
                 rank=index,

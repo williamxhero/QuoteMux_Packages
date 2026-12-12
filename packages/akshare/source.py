@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta
 from functools import lru_cache
 import hashlib
 from io import StringIO
+import json
 from math import isfinite
 
 import pandas as pd
@@ -2293,19 +2294,22 @@ def get_company_profile(code: str) -> StockProfileItem | None:
 
 
 def get_research_reports(code: str, report_date: str, start_date: str, end_date: str) -> list[ResearchReportItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if normalized_code is None:
+        return []
     actual_start, actual_end = _date_range_from_request(report_date, start_date, end_date, 365)
     result = _call_ak("stock_research_report_em", ak.stock_research_report_em, symbol=normalized_code)
     if result is None or result.empty:
         return []
     items: list[ResearchReportItem] = []
     for _, row in result.iterrows():
-        row_date = format_date_value(row.get("日期", ""))
-        if not _date_in_window(row_date, actual_start, actual_end):
+        report_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS, bound_code=normalized_code)
+        row_date = _eastmoney_report_date_value(row.get("日期", ""))
+        if not report_code or not row_date or not _date_in_window(row_date, actual_start, actual_end):
             continue
         items.append(
             ResearchReportItem(
-                code=normalize_stock_code(str(row.get("股票代码", normalized_code))),
+                code=report_code,
                 report_date=row_date,
                 institution=_text_value(row.get("机构", "")),
                 analyst="",
@@ -2320,16 +2324,21 @@ def get_research_reports(code: str, report_date: str, start_date: str, end_date:
 def _eastmoney_report_date_value(value: object) -> str:
     actual_date = format_date_value(value)
     if len(actual_date) == 10:
-        return actual_date
+        try:
+            return date.fromisoformat(actual_date).isoformat()
+        except ValueError:
+            return ""
     parsed_date = pd.to_datetime(value, errors="coerce")
     if pd.isna(parsed_date):
-        return actual_date
+        return ""
     return parsed_date.strftime("%Y-%m-%d")
 
 
 def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, limit: int) -> list[RankingResearchReportItem]:
+    if limit <= 0:
+        return []
     actual_start, actual_end = _date_range_from_request(trade_date, start_date, end_date, 365)
-    page_size = max(1, min(limit, 100))
+    page_size = min(limit, 100)
     params = {
         "industryCode": "*",
         "pageSize": str(page_size),
@@ -2348,47 +2357,57 @@ def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, l
         "pageNum": "1",
         "pageNumber": "1",
     }
-    rows: list[dict[str, object]] = []
+    items: dict[tuple[str, str, str, str], RankingResearchReportItem] = {}
+    seen_pages: set[str] = set()
+    page = 1
     total_page = 1
-    for page in range(1, total_page + 1):
+    while page <= total_page and len(items) < limit:
         params["pageNo"] = str(page)
         params["p"] = str(page)
         params["pageNum"] = str(page)
         params["pageNumber"] = str(page)
-        response = call_provider_api("akshare", "stock_research_report_rank_em", requests.get, "https://reportapi.eastmoney.com/report/list", params=params)
-        payload = response.json()
-        total_page = int(payload.get("TotalPage", total_page) or total_page)
-        page_rows = payload.get("data", [])
-        if isinstance(page_rows, list):
-            rows.extend([row for row in page_rows if isinstance(row, dict)])
-        if len(rows) >= limit:
+        try:
+            response = call_provider_api("akshare", "stock_research_report_rank_em", requests.get,
+                                         "https://reportapi.eastmoney.com/report/list", params=params)
+            payload = response.json()
+        except (ValueError, requests.RequestException, TimeoutError):
             break
-    items: list[RankingResearchReportItem] = []
-    for row in rows[:limit]:
-        row_date = _eastmoney_report_date_value(row.get("publishDate", ""))
-        if not _date_in_window(row_date, actual_start, actual_end):
-            continue
-        institution = _text_value(row.get("orgSName", ""))
-        if institution == "":
-            institution = _text_value(row.get("orgName", ""))
-        rating = _text_value(row.get("emRatingName", ""))
-        if rating == "":
-            rating = _text_value(row.get("sRatingName", ""))
-        target_price = _float_value(row.get("indvAimPriceT", None))
-        if target_price is None:
-            target_price = _float_value(row.get("indvAimPriceL", None))
-        items.append(
-            RankingResearchReportItem(
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            break
+        try:
+            total_page = int(payload.get("TotalPage", total_page) or total_page)
+        except (TypeError, ValueError, OverflowError):
+            total_page = page
+        rows = [row for row in payload["data"] if isinstance(row, dict)]
+        page_identity = json.dumps(rows, sort_keys=True, ensure_ascii=False)
+        if not rows or page_identity in seen_pages:
+            break
+        seen_pages.add(page_identity)
+        for row in rows:
+            code = scoped_stock_row_code(row, (*STOCK_CODE_FIELDS, "stockCode"))
+            row_date = _eastmoney_report_date_value(row.get("publishDate", ""))
+            if not code or not row_date or not _date_in_window(row_date, actual_start, actual_end):
+                continue
+            institution = _text_value(row.get("orgSName", "")) or _text_value(row.get("orgName", ""))
+            rating = _text_value(row.get("emRatingName", "")) or _text_value(row.get("sRatingName", ""))
+            target_price = _float_value(row.get("indvAimPriceT"))
+            if target_price is None:
+                target_price = _float_value(row.get("indvAimPriceL"))
+            title = _text_value(row.get("title", ""))
+            key = (row_date, code, institution, title)
+            items.setdefault(key, RankingResearchReportItem(
                 trade_date=row_date,
-                code=normalize_stock_code(str(row.get("stockCode", ""))),
+                code=code,
                 name=_text_value(row.get("stockName", "")),
                 institution=institution,
                 rating=rating,
                 target_price=target_price,
-                title=_text_value(row.get("title", "")),
-            )
-        )
-    return sorted(items, key=lambda item: (item.trade_date, item.code, item.institution, item.title))
+                title=title,
+            ))
+            if len(items) == limit:
+                break
+        page += 1
+    return [items[key] for key in sorted(items)]
 
 
 def get_surveys(code: str, survey_date: str, start_date: str, end_date: str) -> list[SurveyItem]:

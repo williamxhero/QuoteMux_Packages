@@ -206,14 +206,14 @@
       "support_level": "native",
       "handler_name": "get_rank_broker_monthly_picks",
       "mergeable": true,
-      "notes": ""
+      "notes": "按原始沪深证券身份筛选券商月度金股后排序"
     },
     {
       "capability_id": "rankings.research.reports",
       "support_level": "native",
       "handler_name": "get_rank_research_reports",
       "mergeable": true,
-      "notes": ""
+      "notes": "仅从原始沪深证券研报中取指定区间样本"
     },
     {
       "capability_id": "stocks.factors.adj.snapshot",
@@ -570,7 +570,7 @@
       "support_level": "native",
       "handler_name": "get_research_reports",
       "mergeable": true,
-      "notes": ""
+      "notes": "仅返回沪深个股研报，保留原始证券身份校验"
     },
     {
       "capability_id": "stocks.research.surveys",
