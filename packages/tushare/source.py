@@ -15,6 +15,7 @@ from quotemux.source_packages.instance_context import current_config_value, curr
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES, intraday_quote_cache_needs_refresh
 from platform_models import AdjFactorItem, BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, BSECodeMappingItem, ExpressItem, ForecastItem, IndexCatalogItem, IndexMemberItem, IndexQuoteItem, MarketCapitalFlowItem, NameHistoryItem, ShareholderChangeItem, StockBasicInfo, StockFinancialStatementItem, StockMarginItem, StockMoneyFlowItem, StockQuoteItem, TechnicalFactorItem, TradingCalendarItem, TradingSessionItem
 from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts, stock_market_name
+from .._stock_rows import requested_stock_codes
 from .rate_limit import call_tushare_api
 
 import sys
@@ -965,7 +966,7 @@ def get_board_daily_money_flow_snapshot(trade_date: str, scope: str, limit: int,
 
 def get_market_sessions(codes: str) -> list[TradingSessionItem]:
     items: list[TradingSessionItem] = []
-    for code in [normalize_stock_code(item) for item in codes.split(",") if normalize_stock_code(item)]:
+    for code in dict.fromkeys(requested_stock_codes(codes) or ()):
         items.append(TradingSessionItem(code=code, session_name="pre_open", start_time="09:15:00", end_time="09:25:00", timezone="Asia/Shanghai"))
         items.append(TradingSessionItem(code=code, session_name="continuous", start_time="09:30:00", end_time="11:30:00", timezone="Asia/Shanghai"))
         items.append(TradingSessionItem(code=code, session_name="continuous", start_time="13:00:00", end_time="14:57:00", timezone="Asia/Shanghai"))
