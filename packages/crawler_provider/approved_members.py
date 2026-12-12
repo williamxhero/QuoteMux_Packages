@@ -91,9 +91,10 @@ def _read_pinned_rows(raw: bytes, expected_row_count: int) -> list[dict[str, obj
         if types.is_dictionary(kind):
             kind = kind.value_type
         is_text = types.is_string(kind) or types.is_large_string(kind)
-        valid = is_text or (
-            types.is_date(kind) if name == "trading_date"
-            else name in {"concept_code", "stock_code"} and types.is_integer(kind)
+        valid = (
+            is_text
+            or (name == "trading_date" and types.is_date(kind))
+            or (name != "provider" and types.is_integer(kind))
         )
         if not valid:
             raise ValueError(f"invalid approved concept member Parquet type: {name}")
@@ -124,21 +125,29 @@ def read_approved_concept_member_partition(
     if type(expected_row_count) is not int or expected_row_count < 0:
         raise ValueError("approved concept member partition requires a nonnegative row count")
 
-    root = root.resolve(strict=True)
-    path = concept_member_partition_path(root, provider, board_code, trade_date)
-    raw = _read_partition_bytes(root, path)
+    try:
+        root = root.resolve(strict=True)
+        path = concept_member_partition_path(root, provider, board_code, trade_date)
+        raw = _read_partition_bytes(root, path)
+    except OSError as exc:
+        raise ValueError(
+            f"cannot read approved concept member partition {board_type}:{board_code} on {trade_date}"
+        ) from exc
     if sha256(raw).hexdigest() != expected_sha256:
         raise ValueError("approved concept member partition SHA-256 mismatch")
 
     items = []
+    valid_row_days = (trade_date, trade_date.replace("-", ""))
     for row in _read_pinned_rows(raw, expected_row_count):
         row_day = row["trading_date"]
         if type(row_day) is date:
             row_day = row_day.isoformat()
+        elif type(row_day) is int:
+            row_day = str(row_day)
         row_board = row["concept_code"]
         if type(row_board) is int:
             row_board = str(row_board)
-        if row["provider"] != provider or row_day != trade_date or row_board != board_code:
+        if row["provider"] != provider or row_day not in valid_row_days or row_board != board_code:
             raise ValueError("approved concept member partition row identity mismatch")
         items.append(BoardMemberItem(
             board_code=board_code, code=_canonical_member_code(row["stock_code"]), name="", join_date=trade_date,

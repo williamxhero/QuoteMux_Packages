@@ -80,6 +80,18 @@ def _read_rows(path: Path, sql: str) -> list[tuple]:
         connection.close()
 
 
+def _read_concept_member_rows(path: Path, partition_provider: str) -> list[tuple]:
+    if not path.exists():
+        return []
+    with duckdb.connect(database=":memory:", read_only=False) as connection:
+        # Hive inference can hide a conflicting provider stored in the file.
+        partition = connection.read_parquet(path.as_posix(), hive_partitioning=False)
+        columns = "trading_date, concept_code, stock_code"
+        if any(name.casefold() == "provider" for name in partition.columns):
+            return partition.project(f"provider, {columns}").fetchall()
+        return [(partition_provider, *row) for row in partition.project(columns).fetchall()]
+
+
 def _latest_file(pattern: str) -> Path | None:
     files = sorted(_warehouse_root().glob(pattern))
     if files == []:
@@ -376,14 +388,7 @@ def get_concept_members(concept_id: str, trade_date: str) -> list[BoardMemberIte
         partition_day = actual_trade_date or _date_text(path.stem.rsplit("_", 1)[-1])
         if not partition_day:
             continue
-        rows = _read_rows(
-            path,
-            """
-            select provider, trading_date, concept_code, stock_code
-            from read_parquet(?, hive_partitioning = false)
-            order by stock_code
-            """,
-        )
+        rows = _read_concept_member_rows(path, provider)
         for row in rows:
             if (
                 str(row[0]).strip() != provider
