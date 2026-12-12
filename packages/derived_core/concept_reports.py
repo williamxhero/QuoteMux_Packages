@@ -1,0 +1,251 @@
+"""Canonical daily concept facts and coverage from one local database snapshot."""
+
+from __future__ import annotations
+
+import re
+from datetime import date
+from typing import TypedDict
+
+import pandas as pd
+from platform_models import BoardMoneyFlowItem, BoardQuoteItem
+
+from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE, stock_market_condition
+
+
+class ConceptDailyCoverage(TypedDict):
+    trade_date: str
+    concept_id: str
+    expected_members: int
+    observed_members: int
+    missing_members: int
+    missing_fields: list[str]
+
+
+class ConceptDailyReport(TypedDict):
+    market_scope: str
+    items: list[BoardQuoteItem | BoardMoneyFlowItem]
+    expected_keys: list[tuple[str, str]]
+    missing_keys: list[tuple[str, str]]
+    coverage: list[ConceptDailyCoverage]
+
+
+_CONCEPT_MEMBER_DAYS_SQL = f"""
+    with arguments as (
+        select %s::text[] as concept_ids, %s::date as start_date, %s::date as end_date
+    ),
+    selected_membership as (
+        select m.concept_id, c.name, m.stock_market as market, m.stock_code as code,
+               m.valid_from, m.valid_to
+        from ref.concept_stock_membership m
+        join ref.concept c using (concept_id)
+        cross join arguments a
+        where m.concept_id ~ '^C[0-9]+$'
+          and upper(btrim(coalesce(c.market, ''))) not in (
+              'BJ', 'BSE', 'BJSE', 'XBEI', 'XBSE', 'BEIJING', '北交所', '北京证券交易所'
+          )
+          and (cardinality(a.concept_ids) = 0 or m.concept_id = any(a.concept_ids))
+          and m.valid_from <= a.end_date
+          and (m.valid_to is null or m.valid_to >= a.start_date)
+    ),
+    member_days as (
+        select distinct days.day::date as trade_date, membership.concept_id, membership.name,
+                        membership.market, membership.code, calendar.is_open
+        from selected_membership membership
+        cross join arguments a
+        cross join lateral generate_series(
+            greatest(a.start_date, membership.valid_from)::timestamp,
+            least(a.end_date, coalesce(membership.valid_to, a.end_date))::timestamp,
+            interval '1 day'
+        ) as days(day)
+        left join ref.trade_calendar calendar
+          on calendar.exchange = membership.market and calendar.trade_date = days.day::date
+        where membership.code ~ '^[0-9]{{6}}$'
+          and {stock_market_condition('membership')}
+          and calendar.is_open is distinct from false
+    )
+"""
+
+_QUOTE_INPUTS_SQL = """
+    select m.*, (m.is_open is true and d.code is not null) as observed,
+           case when d.close > 0 and d.close < 'Infinity'::float8 then d.close end as close,
+           case when d.amount > 0 and d.amount < 'Infinity'::float8 then d.amount end as amount,
+           case when d.volume >= 0 and d.volume < 'Infinity'::float8 then d.volume end as volume,
+           case when abs(d.pct_chg) < 'Infinity'::float8 then d.pct_chg end as pct_chg
+    from member_days m
+    left join fact.stock_daily_1d d
+      on m.is_open is true and (d.market, d.code, d.trade_date) = (m.market, m.code, m.trade_date)
+    where d.is_suspended is distinct from true and d.is_st is distinct from true
+"""
+
+_MONEY_FLOW_INPUTS_SQL = """
+    select m.*, (m.is_open is true and f.code is not null) as observed,
+           case when abs(f.main_inflow) < 'Infinity'::float8 then f.main_inflow end as inflow,
+           case when abs(f.main_outflow) < 'Infinity'::float8 then f.main_outflow end as outflow,
+           case when abs(f.net_inflow) < 'Infinity'::float8 then f.net_inflow end as net_inflow
+    from member_days m
+    left join fact.stock_daily_1d d
+      on m.is_open is true and (d.market, d.code, d.trade_date) = (m.market, m.code, m.trade_date)
+    left join fact.stock_money_flow_daily f
+      on m.is_open is true and (f.market, f.code, f.trade_date) = (m.market, m.code, m.trade_date)
+    where d.is_suspended is distinct from true
+"""
+
+_QUOTE_TOTALS_SQL = """
+    sum(volume) filter (where close is not null and amount is not null) as volume,
+    sum(amount) filter (where close is not null) as amount,
+    sum(pct_chg * amount) filter (where close is not null and pct_chg is not null)
+        / nullif(sum(amount) filter (where close is not null and pct_chg is not null), 0) as pct_chg,
+    null::float8 as inflow, null::float8 as outflow, null::float8 as net_inflow
+"""
+
+_MONEY_FLOW_TOTALS_SQL = """
+    null::float8 as volume, null::float8 as amount, null::float8 as pct_chg,
+    sum(inflow) / 100000000.0 as inflow,
+    sum(outflow) / 100000000.0 as outflow,
+    sum(net_inflow) / 100000000.0 as net_inflow
+"""
+
+
+def _report_input(
+    concept_ids: list[str], start_date: str, end_date: str
+) -> tuple[list[str], str, str]:
+    if not isinstance(concept_ids, (list, tuple)) or not all(
+        isinstance(item, str) for item in concept_ids
+    ):
+        raise ValueError("concept IDs must be a sequence of canonical IDs")
+    ids = list(dict.fromkeys(item.strip().upper() for item in concept_ids))
+    if any(re.fullmatch(r"C[0-9]+", item) is None for item in ids):
+        raise ValueError("concept report requires canonical IDs")
+    if not isinstance(start_date, str) or not isinstance(end_date, str):
+        raise ValueError("concept report dates must be strings")
+    start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    if start > end:
+        raise ValueError("concept report date range is reversed")
+    return ids, start.isoformat(), end.isoformat()
+
+
+def _read_report_frame(
+    params: tuple[list[str], str, str], *, money_flow: bool
+) -> pd.DataFrame:
+    from quotemux.infra.db.client import query_dataframe
+
+    inputs_sql = _MONEY_FLOW_INPUTS_SQL if money_flow else _QUOTE_INPUTS_SQL
+    totals_sql = _MONEY_FLOW_TOTALS_SQL if money_flow else _QUOTE_TOTALS_SQL
+    fields = (
+        ("inflow", "net_inflow", "outflow")
+        if money_flow
+        else ("amount", "close", "pct_chg", "volume")
+    )
+    missing_fields_sql = ", ".join(
+        f"case when bool_or(is_open is true and {field} is null) then '{field}' end"
+        for field in fields
+    )
+    frame = query_dataframe(
+        f"""
+        {_CONCEPT_MEMBER_DAYS_SQL},
+        inputs as ({inputs_sql}),
+        summaries as (
+            select trade_date::text as trade_date, concept_id, name,
+                   count(*) as expected_members,
+                   count(*) filter (where observed) as observed_members,
+                   array_remove(array[
+                       case when bool_or(is_open is null) then 'calendar' end,
+                       {missing_fields_sql}
+                   ], null) as missing_fields,
+                   {totals_sql}
+            from inputs
+            group by trade_date, concept_id, name
+        )
+        select * from summaries
+        union all
+        select null, null, null, 0, 0, array[]::text[], null, null, null, null, null, null
+        where not exists (select 1 from summaries)
+        order by trade_date, concept_id
+        """,
+        params,
+    )
+    # query_dataframe returns an empty frame on failure. The query has its own empty-success row.
+    if frame.empty:
+        raise RuntimeError("local concept report query did not complete")
+    return frame
+
+
+def _value(value: float | None) -> float | None:
+    return float(value) if pd.notna(value) else None
+
+
+def _concept_report(
+    concept_ids: list[str], start_date: str, end_date: str, *, money_flow: bool
+) -> ConceptDailyReport:
+    params = _report_input(concept_ids, start_date, end_date)
+    frame = _read_report_frame(params, money_flow=money_flow)
+    report: ConceptDailyReport = {
+        "market_scope": STOCK_FINANCIAL_MARKET_SCOPE,
+        "items": [],
+        "expected_keys": [],
+        "missing_keys": [],
+        "coverage": [],
+    }
+    for row in frame.itertuples(index=False):
+        if row.trade_date is None:
+            continue
+        key = (row.trade_date, row.concept_id)
+        expected = int(row.expected_members)
+        observed = int(row.observed_members)
+        fields = sorted(row.missing_fields)
+        report["expected_keys"].append(key)
+        report["coverage"].append(
+            {
+                "trade_date": row.trade_date,
+                "concept_id": row.concept_id,
+                "expected_members": expected,
+                "observed_members": observed,
+                "missing_members": expected - observed,
+                "missing_fields": fields,
+            }
+        )
+        if expected != observed or fields:
+            report["missing_keys"].append(key)
+
+        if money_flow:
+            inflow, outflow, net_inflow = (
+                _value(value) for value in (row.inflow, row.outflow, row.net_inflow)
+            )
+            if any(value is not None for value in (inflow, outflow, net_inflow)):
+                report["items"].append(
+                    BoardMoneyFlowItem(
+                        board_code=row.concept_id,
+                        trade_date=row.trade_date,
+                        scope="concept",
+                        inflow=inflow,
+                        outflow=outflow,
+                        net_inflow=net_inflow,
+                    )
+                )
+        elif pd.notna(row.amount):
+            report["items"].append(
+                BoardQuoteItem(
+                    board_code=row.concept_id,
+                    board_name=row.name,
+                    trade_time=row.trade_date,
+                    freq="1d",
+                    volume=_value(row.volume),
+                    amount=_value(row.amount),
+                    pct_chg=_value(row.pct_chg),
+                )
+            )
+    return report
+
+
+def get_shsz_concept_daily_report(
+    concept_ids: list[str], start_date: str, end_date: str
+) -> ConceptDailyReport:
+    """Compute canonical daily concept metrics and source coverage without writing facts."""
+    return _concept_report(concept_ids, start_date, end_date, money_flow=False)
+
+
+def get_shsz_concept_money_flow_report(
+    concept_ids: list[str], start_date: str, end_date: str
+) -> ConceptDailyReport:
+    """Sum same-day canonical member funds in 亿元 and report source completeness."""
+    return _concept_report(concept_ids, start_date, end_date, money_flow=True)
