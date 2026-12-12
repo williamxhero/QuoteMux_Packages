@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import pandas as pd
 
 from quotemux.infra.common import split_csv
@@ -60,7 +62,7 @@ def _auction_symbol_code(symbol: str) -> str:
 
 
 def scoped_stock_row_code(
-    row: pd.Series, code_fields: tuple[str, ...] = STOCK_CODE_FIELDS, *, bound_code: str = "",
+    row: pd.Series | Mapping[str, object], code_fields: tuple[str, ...] = STOCK_CODE_FIELDS, *, bound_code: str = "",
 ) -> str:
     """Validate every original code and venue before returning a bare stock code."""
     raw_codes = {field: _text(row.get(field)) for field in code_fields}

@@ -6,6 +6,13 @@
   "description": "通过 QuoteMux 基础 API 派生数据的内置聚合源。",
   "capabilities": [
     {
+      "capability_id": "markets.trading.open_auctions",
+      "support_level": "derived",
+      "handler_name": "get_market_open_auction_sample",
+      "mergeable": false,
+      "notes": "从同日沪深龙虎榜前 200 行和已核验本地开盘竞价记录派生已观测样本。"
+    },
+    {
       "capability_id": "stocks.factors.technical",
       "support_level": "derived",
       "handler_name": "get_technical_factors",
@@ -112,6 +119,7 @@
     "get_concept_money_flow": "quotemux_packages.derived_core.source:get_concept_money_flow",
     "get_concept_daily_money_flow_snapshot": "quotemux_packages.derived_core.source:get_concept_daily_money_flow_snapshot",
     "get_industry_board_quotes": "quotemux_packages.derived_core.source:get_industry_board_quotes",
+    "get_market_open_auction_sample": "quotemux_packages.derived_core.open_auction_sample:get_market_open_auction_sample",
     "get_concept_members": "quotemux_packages.derived_core.source:get_concept_members",
     "get_concept_quotes": "quotemux_packages.derived_core.source:get_concept_quotes",
     "get_shsz_concept_daily_report": "quotemux_packages.derived_core.concept_reports:get_shsz_concept_daily_report",
