@@ -88,3 +88,16 @@ the raw bodies with the capture's validators, and reconstructs the normalized
 items and exclusion ledger. A failed or injected-transport capture is ineligible
 for this replay. Replay performs no HTTP or database I/O and does not establish a
 trading-day cutoff or expand the supported markets.
+
+## 沪深普通股交易日历
+
+内部能力 `markets.calendar.trading.official` 分开读取沪市和深市经独立批准的日历。它从工作日规则和对应交易所的年度休市通知生成完整年度的计划日历，再应用有原件支持的全市场开休市调整。个股停牌、盘中临时停市和港股通日历不作为全市场日期调整。两所 2026 年分别公布了年度安排。 [上交所通知](https://big5.sse.com.cn/site/cht/www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml) · [深交所通知](https://www.szse.cn/disclosure/notice/general/t20251222_618087.html)
+
+审核人需核对当年适用的交易规则、休市安排及后续全市场调整，把原文 SHA-256 与归一化日期一并固定在批准记录中。`annual_notice` 和 `trading_rule` 均为 `{"url":"…","sha256":"…"}`，使用交易所原始链接。规范交易日的规则及特殊交易停市措施以各所适用版本为准。 [上交所交易规则（2026 年修订）](https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml) · [深交所交易规则（2026 年修订）](https://docs.static.szse.cn/www/lawrules/rule/trade/current/W020260424690713155663.pdf)
+
+- 批准文件名为 `<审批摘要>.json`，`format` 使用 `quotemux-exchange-calendar-approval-v1`，`exchange` 只使用 `SHSE` 或 `SZSE`，`year` 为四位年份对应的整数。
+- 每个公告原件存为 `<原件摘要>.evidence`，保留原始字节。年度休市区间写到 `holiday_closures`，每项包含 `start_date` 和 `end_date`。后续全市场调整写到 `market_overrides`，每项另有布尔 `is_open` 和 `notice` 原件信息。区间包含两端，两类列表分别拒绝内部重叠。后续调整可覆盖原计划。
+- `reviewed_through` 标记审核人完成全市场调整核对的最后一天。该日北京时间 15:30 不得晚于 `reviewed_at_utc`。`reviewed_through=null` 表示仅提供计划安排。请求区间可以包含计划日期，回执单列已核验截止日，供需要完整交易日证据的消费方按其要求校验。
+- 通过 `QUOTEMUX_EXCHANGE_CALENDAR_INDEX` 指定本地索引，通过 `QUOTEMUX_EXCHANGE_CALENDAR_INDEX_SHA256` 指定独立持有的索引摘要。索引使用 `{"format":"quotemux-exchange-calendar-index-v1","markets":{"SHSE":{"2026":"…"},"SZSE":{"2026":"…"}}}`。批准与原件和索引放在同一目录。未来年份可留待批准。
+
+`get_official_trading_calendar(exchange, start_date, end_date)` 返回单一交易所、同一年度中请求区间内逐个自然日的回执。`replay_official_trading_calendar(evidence_root, approval_sha256)` 可直接复核某份批准并重建整年。`CalendarApprovalUnavailable` 表示所请求的交易所及年份尚未配置批准。文件损坏、标签不符和证据冲突均直接失败。上述入口都在本机重放；消费方仍需比对回执与其数据库事实，随后按自身规则完成发布。
