@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta
 from functools import lru_cache
 import hashlib
 from io import StringIO
+from math import isfinite
 
 import pandas as pd
 import re
@@ -1515,6 +1516,11 @@ def _latest_akshare_trade_date() -> str:
     return valid_dates[-1] if valid_dates else ""
 
 
+def _auction_number(value: object) -> float | None:
+    number = _float_value(value)
+    return number if number is not None and isfinite(number) else None
+
+
 def _open_auction_from_tick(code: str, trade_date: str) -> AuctionItem | None:
     actual_trade_date = format_date_value(trade_date)
     if actual_trade_date == "" or actual_trade_date != _latest_akshare_trade_date():
@@ -1536,9 +1542,9 @@ def _open_auction_from_tick(code: str, trade_date: str) -> AuctionItem | None:
         code=code,
         trade_date=actual_trade_date,
         auction_time=str(row.get("成交时间", "")),
-        price=_float_value(row.get("成交价格")),
-        volume=_float_value(row.get("成交量")),
-        amount=_float_value(row.get("成交金额")),
+        price=_auction_number(row.get("成交价格")),
+        volume=_auction_number(row.get("成交量")),
+        amount=_auction_number(row.get("成交金额")),
         session="open",
     )
 
