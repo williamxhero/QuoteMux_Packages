@@ -11,13 +11,6 @@
       "handler_name": "get_bse_code_mappings",
       "mergeable": false,
       "notes": "Complete official 2025 BSE code switch cohorts. Effective dates come from the two switch notices."
-    },
-    {
-      "capability_id": "markets.calendar.trading.official",
-      "support_level": "native",
-      "handler_name": "get_official_trading_calendar",
-      "mergeable": false,
-      "notes": "Internal SHSE and SZSE equity calendars replayed from separate, independently approved official originals. Every requested civil day is present with an explicit status."
     }
   ],
   "capability_tags": ["stocks", "official", "lifecycle"],

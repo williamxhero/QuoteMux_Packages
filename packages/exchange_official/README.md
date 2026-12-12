@@ -91,7 +91,7 @@ trading-day cutoff or expand the supported markets.
 
 ## 沪深普通股交易日历
 
-内部能力 `markets.calendar.trading.official` 分开读取沪市和深市经独立批准的日历。它从工作日规则和对应交易所的年度休市通知生成完整年度的计划日历，再应用有原件支持的全市场开休市调整。个股停牌、盘中临时停市和港股通日历不作为全市场日期调整。两所 2026 年分别公布了年度安排。 [上交所通知](https://big5.sse.com.cn/site/cht/www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml) · [深交所通知](https://www.szse.cn/disclosure/notice/general/t20251222_618087.html)
+专用处理器 `get_official_trading_calendar` 分开读取沪市和深市经独立批准的日历。调用者通过来源包注册表显式选择该处理器。它从工作日规则和对应交易所的年度休市通知生成完整年度的计划日历，再应用有原件支持的全市场开休市调整。个股停牌、盘中临时停市和港股通日历不作为全市场日期调整。两所 2026 年分别公布了年度安排。 [上交所通知](https://big5.sse.com.cn/site/cht/www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml) · [深交所通知](https://www.szse.cn/disclosure/notice/general/t20251222_618087.html)
 
 审核人需核对当年适用的交易规则、休市安排及后续全市场调整，把原文 SHA-256 与归一化日期一并固定在批准记录中。`annual_notice` 和 `trading_rule` 均为 `{"url":"…","sha256":"…"}`，使用交易所原始链接。规范交易日的规则及特殊交易停市措施以各所适用版本为准。 [上交所交易规则（2026 年修订）](https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml) · [深交所交易规则（2026 年修订）](https://docs.static.szse.cn/www/lawrules/rule/trade/current/W020260424690713155663.pdf)
 
