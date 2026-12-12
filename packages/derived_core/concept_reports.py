@@ -32,6 +32,13 @@ class ConceptDailyReport(TypedDict):
     coverage: list[ConceptDailyCoverage]
 
 
+class ConceptDailyRepairReport(ConceptDailyReport):
+    excluded_concept_ids: list[str]
+
+
+_BEIJING_MARKET_TAGS_SQL = "'BJ', 'BSE', 'BJSE', 'XBEI', 'XBSE', 'BEIJING', '北交所', '北京证券交易所'"
+
+
 _CONCEPT_MEMBER_DAYS_SQL = f"""
     with arguments as (
         select %s::text[] as concept_ids, %s::date as start_date, %s::date as end_date
@@ -43,9 +50,7 @@ _CONCEPT_MEMBER_DAYS_SQL = f"""
         join ref.concept c using (concept_id)
         cross join arguments a
         where m.concept_id ~ '^C[0-9]+$'
-          and upper(btrim(coalesce(c.market, ''))) not in (
-              'BJ', 'BSE', 'BJSE', 'XBEI', 'XBSE', 'BEIJING', '北交所', '北京证券交易所'
-          )
+          and upper(btrim(coalesce(c.market, ''))) not in ({_BEIJING_MARKET_TAGS_SQL})
           and (cardinality(a.concept_ids) = 0 or m.concept_id = any(a.concept_ids))
           and m.valid_from <= a.end_date
           and (m.valid_to is null or m.valid_to >= a.start_date)
@@ -67,6 +72,23 @@ _CONCEPT_MEMBER_DAYS_SQL = f"""
           and calendar.is_open is distinct from false
     )
 """
+
+_EXCLUDED_REPAIR_CONCEPTS_SQL = f"""
+    excluded_concepts as (
+        select catalog.concept_id
+        from arguments a
+        join ref.concept catalog on catalog.concept_id = any(a.concept_ids)
+        where upper(btrim(coalesce(catalog.market, ''))) in ({_BEIJING_MARKET_TAGS_SQL})
+        or coalesce((
+            select bool_and(upper(btrim(coalesce(membership.stock_market, ''))) in ({_BEIJING_MARKET_TAGS_SQL}))
+            from ref.concept_stock_membership membership
+            where membership.concept_id = catalog.concept_id
+              and membership.valid_from <= a.end_date
+              and (membership.valid_to is null or membership.valid_to >= a.start_date)
+        ), false)
+    )
+"""
+
 
 _QUOTE_INPUTS_SQL = """
     select m.*, (m.is_open is true and d.code is not null) as observed,
@@ -112,13 +134,18 @@ def _money_flow_inputs_sql(start_date: str, end_date: str) -> str:
         )
     """
 
-_QUOTE_TOTALS_SQL = """
-    sum(volume) filter (where close is not null and amount is not null) as volume,
-    sum(amount) filter (where close is not null) as amount,
-    sum(pct_chg * amount) filter (where close is not null and pct_chg is not null)
-        / nullif(sum(amount) filter (where close is not null and pct_chg is not null), 0) as pct_chg,
-    null::float8 as inflow, null::float8 as outflow, null::float8 as net_inflow
-"""
+def _quote_totals_sql(*, repair: bool) -> str:
+    def total(expression: str) -> str:
+        # A signed fact digest depends on the accumulator's float8 order.
+        return f"sum({expression} order by market, code)" if repair else f"sum({expression})"
+
+    return f"""
+        {total('volume')} filter (where close is not null and amount is not null) as volume,
+        {total('amount')} filter (where close is not null) as amount,
+        {total('pct_chg * amount')} filter (where close is not null and pct_chg is not null)
+            / nullif({total('amount')} filter (where close is not null and pct_chg is not null), 0) as pct_chg,
+        null::float8 as inflow, null::float8 as outflow, null::float8 as net_inflow
+    """
 
 _MONEY_FLOW_TOTALS_SQL = """
     null::float8 as volume, null::float8 as amount, null::float8 as pct_chg,
@@ -147,12 +174,18 @@ def _report_input(
 
 
 def _read_report_frame(
-    params: tuple[list[str], str, str], *, money_flow: bool
+    params: tuple[list[str], str, str], *, money_flow: bool, quote_repair: bool = False,
 ) -> pd.DataFrame:
     from quotemux.infra.db.client import query_dataframe
 
     inputs_sql = _money_flow_inputs_sql(params[1], params[2]) if money_flow else f"inputs as ({_QUOTE_INPUTS_SQL})"
-    totals_sql = _MONEY_FLOW_TOTALS_SQL if money_flow else _QUOTE_TOTALS_SQL
+    totals_sql = _MONEY_FLOW_TOTALS_SQL if money_flow else _quote_totals_sql(repair=quote_repair)
+    exclusions_cte = f"{_EXCLUDED_REPAIR_CONCEPTS_SQL}," if quote_repair else ""
+    exclusion_rows = """
+        union all
+        select null, concept_id, null, 0, 0, array[]::text[], null, null, null, null, null, null
+        from excluded_concepts
+    """ if quote_repair else ""
     fields = (
         ("inflow", "net_inflow", "outflow")
         if money_flow
@@ -165,6 +198,7 @@ def _read_report_frame(
     frame = query_dataframe(
         f"""
         {_CONCEPT_MEMBER_DAYS_SQL},
+        {exclusions_cte}
         {inputs_sql},
         summaries as (
             select trade_date::text as trade_date, concept_id, name,
@@ -182,6 +216,7 @@ def _read_report_frame(
         union all
         select null, null, null, 0, 0, array[]::text[], null, null, null, null, null, null
         where not exists (select 1 from summaries)
+        {exclusion_rows}
         order by trade_date, concept_id
         """,
         params,
@@ -197,10 +232,11 @@ def _value(value: float | None) -> float | None:
 
 
 def _concept_report(
-    concept_ids: list[str], start_date: str, end_date: str, *, money_flow: bool
+    concept_ids: list[str], start_date: str, end_date: str, *, money_flow: bool,
+    excluded_concept_ids: list[str] | None = None,
 ) -> ConceptDailyReport:
     params = _report_input(concept_ids, start_date, end_date)
-    frame = _read_report_frame(params, money_flow=money_flow)
+    frame = _read_report_frame(params, money_flow=money_flow, quote_repair=excluded_concept_ids is not None)
     report: ConceptDailyReport = {
         "market_scope": STOCK_FINANCIAL_MARKET_SCOPE,
         "items": [],
@@ -210,6 +246,8 @@ def _concept_report(
     }
     for row in frame.itertuples(index=False):
         if row.trade_date is None:
+            if excluded_concept_ids is not None and isinstance(row.concept_id, str):
+                excluded_concept_ids.append(row.concept_id)
             continue
         key = (row.trade_date, row.concept_id)
         expected = int(row.expected_members)
@@ -264,6 +302,17 @@ def get_shsz_concept_daily_report(
 ) -> ConceptDailyReport:
     """Compute canonical daily concept metrics and source coverage without writing facts."""
     return _concept_report(concept_ids, start_date, end_date, money_flow=False)
+
+
+def get_shsz_concept_daily_repair_report(
+    concept_ids: list[str], start_date: str, end_date: str,
+) -> ConceptDailyRepairReport:
+    """Compute repeatable daily repair facts and known exclusions in one snapshot."""
+    excluded_concept_ids: list[str] = []
+    report = _concept_report(
+        concept_ids, start_date, end_date, money_flow=False, excluded_concept_ids=excluded_concept_ids,
+    )
+    return {**report, "excluded_concept_ids": sorted(excluded_concept_ids)}
 
 
 def get_shsz_concept_money_flow_report(

@@ -80,7 +80,7 @@
       "support_level": "derived",
       "handler_name": "get_concept_quotes",
       "mergeable": true,
-      "notes": "基于 ref.concept_stock_membership 与个股日线按成交额加权派生概念强弱指标。股票范围限沪深。 get_shsz_concept_daily_report 提供同口径的本地逐日指标与覆盖报告。"
+      "notes": "基于 ref.concept_stock_membership 与个股日线按成交额加权派生概念强弱指标。股票范围限沪深。 get_shsz_concept_daily_report 提供同口径的本地逐日指标与覆盖报告。 get_shsz_concept_daily_repair_report 提供顺序固定的逐日补数值与可证实的范围外概念。"
     },
     {
       "capability_id": "concepts.indicators.money_flow",
@@ -115,6 +115,7 @@
     "get_concept_members": "quotemux_packages.derived_core.source:get_concept_members",
     "get_concept_quotes": "quotemux_packages.derived_core.source:get_concept_quotes",
     "get_shsz_concept_daily_report": "quotemux_packages.derived_core.concept_reports:get_shsz_concept_daily_report",
+    "get_shsz_concept_daily_repair_report": "quotemux_packages.derived_core.concept_reports:get_shsz_concept_daily_repair_report",
     "get_shsz_concept_money_flow_report": "quotemux_packages.derived_core.concept_reports:get_shsz_concept_money_flow_report",
     "get_next_trading_days": "quotemux_packages.derived_core.source:get_next_trading_days",
     "get_previous_trading_days": "quotemux_packages.derived_core.source:get_previous_trading_days",
