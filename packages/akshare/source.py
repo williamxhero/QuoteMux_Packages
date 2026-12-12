@@ -48,7 +48,7 @@ from quotemux.infra.common import add_quote_metrics, aggregate_ohlc, build_time_
 from quotemux.runtime_core.quality import build_akshare_index_symbol, calibrate_quote_units
 from quotemux.infra.provider_runtime.core import call_provider_api
 from platform_models import AdjFactorItem, AuctionItem, BlockTradeItem, BoardCatalogItem, BoardCategoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, ConnectCapitalFlowItem, DisclosureDateItem, DividendItem, DragonTigerInstitutionItem, DragonTigerItem, ExpressItem, ForecastItem, HKConnectHoldingItem, HotMoneyDetailItem, IndexMemberItem, IndexQuoteItem, LimitOrderAmountItem, MainBusinessItem, MarketCapitalFlowItem, NewsEventItem, PledgeDetailItem, PledgeStatItem, RankingResearchReportItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockFinanceIndicatorItem, StockFinancialStatementItem, StockMoneyFlowItem, StockProfileItem, StockQuoteItem, SurveyItem, TradingCalendarItem, UnlockScheduleItem
-from .._stock_rows import STOCK_CODE_FIELDS, requested_stock_code, scoped_stock_row_code
+from .._stock_rows import AUCTION_CODE_FIELDS, STOCK_CODE_FIELDS, requested_stock_code, requested_stock_codes, scoped_stock_row_code
 
 
 DEFAULT_LOOKBACK_DAYS = 30
@@ -1515,28 +1515,25 @@ def _latest_akshare_trade_date() -> str:
     return valid_dates[-1] if valid_dates else ""
 
 
-def _stock_tick_symbol(code: str) -> str:
-    normalized_code = normalize_stock_code(code)
-    market = _stock_market(normalized_code)
-    return f"{market}{normalized_code}"
-
-
 def _open_auction_from_tick(code: str, trade_date: str) -> AuctionItem | None:
-    actual_code = normalize_stock_code(code)
     actual_trade_date = format_date_value(trade_date)
-    if actual_code == "" or actual_trade_date == "" or actual_trade_date != _latest_akshare_trade_date():
+    if actual_trade_date == "" or actual_trade_date != _latest_akshare_trade_date():
         return None
-    result = _call_ak("stock_zh_a_tick_tx_js", ak.stock_zh_a_tick_tx_js, symbol=_stock_tick_symbol(actual_code))
+    result = _call_ak("stock_zh_a_tick_tx_js", ak.stock_zh_a_tick_tx_js, symbol=_akshare_stock_symbol(code))
     if result is None or result.empty or "成交时间" not in result.columns:
         return None
     work = result.copy()
     work["成交时间"] = work["成交时间"].astype(str)
-    work = work[(work["成交时间"] >= "09:25:00") & (work["成交时间"] < "09:26:00")]
+    work = work[work["成交时间"].str.fullmatch(r"09:25:[0-5][0-9](?:\.[0-9]+)?")]
+    if work.empty:
+        return None
+    codes = work.apply(scoped_stock_row_code, axis=1, args=(AUCTION_CODE_FIELDS,), bound_code=code)
+    work = work.loc[codes == code]
     if work.empty:
         return None
     row = work.sort_values("成交时间").iloc[0]
     return AuctionItem(
-        code=actual_code,
+        code=code,
         trade_date=actual_trade_date,
         auction_time=str(row.get("成交时间", "")),
         price=_float_value(row.get("成交价格")),
@@ -1548,7 +1545,8 @@ def _open_auction_from_tick(code: str, trade_date: str) -> AuctionItem | None:
 
 def get_auctions(code: str, session: str, trade_date: str, start_date: str, end_date: str) -> list[AuctionItem]:
     actual_session = session or "open"
-    if actual_session != "open":
+    requested_code = requested_stock_code(code)
+    if actual_session != "open" or not requested_code:
         return []
     actual_trade_date = format_date_value(trade_date)
     if actual_trade_date == "":
@@ -1566,13 +1564,16 @@ def get_auctions(code: str, session: str, trade_date: str, start_date: str, end_
                 actual_trade_date = latest_trade_date
             else:
                 actual_trade_date = actual_end
-    item = _open_auction_from_tick(code, actual_trade_date)
+    item = _open_auction_from_tick(requested_code, actual_trade_date)
     return [] if item is None else [item]
 
 
 def get_market_open_auctions(codes: str, trade_date: str) -> list[AuctionItem]:
+    requested_codes = requested_stock_codes(codes)
+    if not requested_codes:
+        return []
     items: list[AuctionItem] = []
-    for code in split_csv(codes):
+    for code in requested_codes:
         item = _open_auction_from_tick(code, trade_date)
         if item is not None:
             items.append(item)

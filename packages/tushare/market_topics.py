@@ -1,15 +1,13 @@
 ﻿from __future__ import annotations
 
-from datetime import date
-
 import pandas as pd
 
-from quotemux.infra.cache.store import filter_frame_by_date_range, normalize_day_key
+from quotemux.infra.cache.store import filter_frame_by_date_range
 from platform_models import AuctionItem, BlockTradeItem, ConnectActiveTop10Item, ConnectCapitalFlowItem, ConnectQuotaItem, DragonTigerInstitutionItem, DragonTigerItem, HotMoneyDetailItem, HotMoneyProfileItem
-from quotemux.infra.common import normalize_stock_code, split_csv, stock_code_to_ts
+from quotemux.infra.common import normalize_stock_code, stock_code_to_ts
 from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE, scoped_stock_code, scoped_stock_item_code
-from .._stock_rows import requested_stock_code, scoped_stock_row_code
-from .helpers import normalize_date_range, plan_days, query_frame, read_cached_once, read_cached_ranges
+from .._stock_rows import requested_stock_code, requested_stock_codes, scoped_stock_row_code
+from .helpers import cache_trade_day, normalize_date_range, plan_days, query_frame, read_cached_once, read_cached_ranges
 from .stocks import get_auctions
 
 
@@ -276,25 +274,13 @@ _DRAGON_TIGER_INST_FIELDS = (*_STOCK_EVENT_IDENTITY, *_STOCK_EVENT_AMOUNTS, "ins
 _HOT_MONEY_DETAIL_FIELDS = (*_STOCK_EVENT_IDENTITY, "stock_name", *_STOCK_EVENT_AMOUNTS)
 
 
-def _cache_trade_day(value: object) -> str:
-    try:
-        day = normalize_day_key(value.strip() if isinstance(value, str) else value)
-    except (TypeError, ValueError):
-        return ""
-    if not day or isinstance(value, date):
-        return day
-    # strptime also accepts some noncanonical dates, such as a seven-digit day.
-    iso_day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
-    return day if str(value).strip() in {day, iso_day} else ""
-
-
 def _usable_stock_event_cache(
     frame: pd.DataFrame, fields: tuple[str, ...], text_fields: tuple[str, ...], requested_code: str = "",
 ) -> pd.DataFrame:
     if frame.empty or not frame.columns.is_unique or not set(fields).issubset(frame.columns):
         return pd.DataFrame(columns=fields)
 
-    days = frame["trade_date"].map(_cache_trade_day)
+    days = frame["trade_date"].map(cache_trade_day)
     if (days == "").any():
         # Without a day for every row, none of this file's existing coverage can be attributed safely.
         return pd.DataFrame(columns=fields)
@@ -496,11 +482,13 @@ def get_hot_money_details(trade_date: str, start_date: str, end_date: str, name:
 
 
 def get_market_open_auctions(codes: str, trade_date: str) -> list[AuctionItem]:
-    items: list[AuctionItem] = []
-    actual_codes = split_csv(codes)
-    if actual_codes == []:
+    requested_codes = requested_stock_codes(codes)
+    if requested_codes is None:
+        return []
+    if not requested_codes:
         return get_auctions("", "open", trade_date, "", "")
-    for code in actual_codes:
+    items: list[AuctionItem] = []
+    for code in requested_codes:
         items.extend(get_auctions(code, "open", trade_date, "", ""))
     return items
 

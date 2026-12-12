@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
-from quotemux.infra.cache.store import build_cache_path, merge_cache_frame, plan_missing_ranges, read_cache_frame, write_cache_frame
+from quotemux.infra.cache.store import build_cache_path, merge_cache_frame, normalize_day_key, plan_missing_ranges, read_cache_frame, write_cache_frame
 from quotemux.infra.common import format_date_value
 from quotemux.infra.config import DATE_FORMAT
 
@@ -69,6 +69,18 @@ def plan_days(start_value: str, end_value: str) -> list[str]:
         items.append(current.strftime(DATE_FORMAT))
         current += timedelta(days=1)
     return items
+
+
+def cache_trade_day(value: object) -> str:
+    try:
+        day = normalize_day_key(value.strip() if isinstance(value, str) else value)
+    except (TypeError, ValueError):
+        return ""
+    if not day or isinstance(value, date):
+        return day
+    # strptime also accepts some noncanonical dates, such as a seven-digit day.
+    iso_day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    return day if str(value).strip() in {day, iso_day} else ""
 
 
 def read_cached_ranges(
