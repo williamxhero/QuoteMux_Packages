@@ -98,6 +98,8 @@ _STRATEGY_FACTOR_IDENTITY_JOIN_SQL = """
 """
 
 
+# The strict host checks this before invoking the installed strategy handler.
+STRATEGY_WINDOW_FINANCE_REVIEW_REVISION = 1
 _STRATEGY_FORMAL_FINANCE_DAY = date(2026, 11, 19)
 _STRATEGY_FINANCE_PROOF_AVAILABLE_SQL = """
     select not exists (
