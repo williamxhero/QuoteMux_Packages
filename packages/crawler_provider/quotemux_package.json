@@ -56,7 +56,8 @@
     "get_limit_stock_candidates": "quotemux_packages.crawler_provider.source:get_limit_stock_candidates",
     "get_concept_catalog": "quotemux_packages.crawler_provider.source:get_concept_catalog",
     "get_concept_quotes": "quotemux_packages.crawler_provider.source:get_concept_quotes",
-    "get_concept_members": "quotemux_packages.crawler_provider.source:get_concept_members"
+    "get_concept_members": "quotemux_packages.crawler_provider.source:get_concept_members",
+    "read_approved_concept_member_partition": "quotemux_packages.crawler_provider.approved_members:read_approved_concept_member_partition"
   },
   "origin": "builtin",
   "package_root": ""
