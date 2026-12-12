@@ -269,14 +269,14 @@
       "support_level": "partial",
       "handler_name": "get_rank_research_reports",
       "mergeable": true,
-      "notes": "东方财富研报列表"
+      "notes": "东方财富研报列表，仅返回分页内符合沪深身份和日期的样本"
     },
     {
       "capability_id": "stocks.research.reports",
       "support_level": "partial",
       "handler_name": "get_research_reports",
       "mergeable": true,
-      "notes": "东方财富个股研报，分析师和目标价不稳定映射"
+      "notes": "东方财富沪深个股研报，分析师和目标价不稳定映射"
     },
     {
       "capability_id": "stocks.research.surveys",

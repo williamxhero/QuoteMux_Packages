@@ -121,12 +121,16 @@ def read_cached_ranges(
     return merged_cache
 
 
-def read_cached_once(namespace: list[str], identity: dict[str, str], fetcher) -> pd.DataFrame:
+def read_cached_once(namespace: list[str], identity: dict[str, str], fetcher, *, cache_filter=None) -> pd.DataFrame:
     cache_path = build_cache_path("tushare", namespace, identity)
     cache_df = read_cache_frame(cache_path)
+    if cache_filter is not None:
+        cache_df = cache_filter(cache_df)
     if not cache_df.empty:
         return cache_df
     fetched_df = fetcher()
+    if cache_filter is not None:
+        fetched_df = cache_filter(fetched_df)
     if fetched_df.empty:
         return cache_df
     write_cache_frame(cache_path, fetched_df)
