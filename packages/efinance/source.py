@@ -12,6 +12,7 @@ from quotemux.infra.common import build_time_bounds, format_date_value, format_d
 from quotemux.runtime_core.quality import calibrate_quote_units
 from quotemux.infra.provider_runtime.core import call_provider_api
 from platform_models import BoardQuoteItem, DragonTigerItem, ExpressItem, ShareholderCountItem, StockFinanceIndicatorItem, IndexMemberItem, IndexQuoteItem, StockQuoteItem
+from .._stock_rows import requested_stock_code, scoped_stock_row_code
 
 import sys
 _saved_paths = [path for path in sys.path if "quotemux_packages" in path or ("packages" in path and "site-packages" not in path and "dist-packages" not in path)]
@@ -523,15 +524,17 @@ def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
 
 
 def get_dragon_tiger(trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[DragonTigerItem]:
+    requested_code = requested_stock_code(code)
+    if requested_code is None:
+        return []
     actual_start, actual_end = _date_window(trade_date, start_date, end_date, 30)
     result = _call_ef("stock.get_daily_billboard", ef.stock.get_daily_billboard, actual_start, actual_end)
     if result is None or result.empty:
         return []
-    normalized_code = normalize_stock_code(code)
     items: list[DragonTigerItem] = []
     for _, row in result.iterrows():
-        row_code = normalize_stock_code(str(row.get("股票代码", "")))
-        if normalized_code and row_code != normalized_code:
+        row_code = scoped_stock_row_code(row)
+        if not row_code or (requested_code and row_code != requested_code):
             continue
         items.append(
             DragonTigerItem(

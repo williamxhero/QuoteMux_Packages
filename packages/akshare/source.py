@@ -46,9 +46,9 @@ from quotemux.infra.cache.store import build_cache_path, filter_frame_by_date_ra
 from quotemux.common import intraday_quote_cache_needs_refresh
 from quotemux.infra.common import add_quote_metrics, aggregate_ohlc, build_time_bounds, format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code, split_csv
 from quotemux.runtime_core.quality import build_akshare_index_symbol, calibrate_quote_units
-from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code
 from quotemux.infra.provider_runtime.core import call_provider_api
 from platform_models import AdjFactorItem, AuctionItem, BlockTradeItem, BoardCatalogItem, BoardCategoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, ConnectCapitalFlowItem, DisclosureDateItem, DividendItem, DragonTigerInstitutionItem, DragonTigerItem, ExpressItem, ForecastItem, HKConnectHoldingItem, HotMoneyDetailItem, IndexMemberItem, IndexQuoteItem, LimitOrderAmountItem, MainBusinessItem, MarketCapitalFlowItem, NewsEventItem, PledgeDetailItem, PledgeStatItem, RankingResearchReportItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockFinanceIndicatorItem, StockFinancialStatementItem, StockMoneyFlowItem, StockProfileItem, StockQuoteItem, SurveyItem, TradingCalendarItem, UnlockScheduleItem
+from .._stock_rows import requested_stock_code, scoped_stock_row_code
 
 
 DEFAULT_LOOKBACK_DAYS = 30
@@ -1300,38 +1300,18 @@ def _sum_optional_values(first: float | None, second: float | None) -> float | N
 
 
 def get_block_trades(trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[BlockTradeItem]:
-    try:
-        requested_code = scoped_stock_code(code) if code.strip() else ""
-    except ValueError:
+    requested_code = requested_stock_code(code)
+    if requested_code is None:
         return []
     actual_start, actual_end = _date_window(trade_date, start_date, end_date, 30)
     result = _call_ak("stock_dzjy_mrmx", ak.stock_dzjy_mrmx, symbol="A股", start_date=actual_start.replace("-", ""), end_date=actual_end.replace("-", ""))
     if result is None or result.empty:
         return []
     code_fields = ("代码", "浠ｇ爜", "证券代码", "code", "ts_code")
-    venue_fields = {
-        "exchange": "exchange", "stock_market": "stock_market", "market": "market",
-        "交易所": "exchange", "所属交易所": "exchange", "市场": "market", "所属市场": "market",
-    }
-    venue_aliases = {
-        "上交所": "SHSE", "上海证券交易所": "SHSE", "沪市": "SHSE",
-        "深交所": "SZSE", "深圳证券交易所": "SZSE", "深市": "SZSE",
-    }
     items: list[BlockTradeItem] = []
     for _, row in result.iterrows():
-        raw_codes = (_text_value(row.get(field)).strip() for field in code_fields)
-        try:
-            codes = {scoped_stock_code(raw_code) for raw_code in raw_codes if raw_code}
-            if len(codes) != 1:
-                continue
-            row_code, = codes
-            for field, identity_field in venue_fields.items():
-                venue = _text_value(row.get(field)).strip()
-                if venue:
-                    scoped_stock_item_code({"code": row_code, identity_field: venue_aliases.get(venue, venue)})
-        except ValueError:
-            continue
-        if requested_code and row_code != requested_code:
+        row_code = scoped_stock_row_code(row, code_fields)
+        if not row_code or (requested_code and row_code != requested_code):
             continue
         items.append(
             BlockTradeItem(
@@ -1349,15 +1329,17 @@ def get_block_trades(trade_date: str, start_date: str, end_date: str, code: str,
 
 
 def get_dragon_tiger(trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[DragonTigerItem]:
+    requested_code = requested_stock_code(code)
+    if requested_code is None:
+        return []
     actual_start, actual_end = _date_window(trade_date, start_date, end_date, 30)
     result = _call_ak("stock_lhb_detail_em", ak.stock_lhb_detail_em, start_date=actual_start.replace("-", ""), end_date=actual_end.replace("-", ""))
     if result is None or result.empty:
         return []
-    normalized_code = normalize_stock_code(code)
     items: list[DragonTigerItem] = []
     for _, row in result.iterrows():
-        row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
-        if normalized_code and row_code != normalized_code:
+        row_code = scoped_stock_row_code(row)
+        if not row_code or (requested_code and row_code != requested_code):
             continue
         items.append(
             DragonTigerItem(
@@ -1374,15 +1356,17 @@ def get_dragon_tiger(trade_date: str, start_date: str, end_date: str, code: str,
 
 
 def get_dragon_tiger_institutions(trade_date: str, start_date: str, end_date: str, code: str, limit: int) -> list[DragonTigerInstitutionItem]:
+    requested_code = requested_stock_code(code)
+    if requested_code is None:
+        return []
     actual_start, actual_end = _date_window(trade_date, start_date, end_date, 30)
     result = _call_ak("stock_lhb_jgmmtj_em", ak.stock_lhb_jgmmtj_em, start_date=actual_start.replace("-", ""), end_date=actual_end.replace("-", ""))
     if result is None or result.empty:
         return []
-    normalized_code = normalize_stock_code(code)
     items: list[DragonTigerInstitutionItem] = []
     for _, row in result.iterrows():
-        row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
-        if normalized_code and row_code != normalized_code:
+        row_code = scoped_stock_row_code(row)
+        if not row_code or (requested_code and row_code != requested_code):
             continue
         buy_count = pd.to_numeric(row.get("买方机构数"), errors="coerce")
         sell_count = pd.to_numeric(row.get("卖方机构数"), errors="coerce")

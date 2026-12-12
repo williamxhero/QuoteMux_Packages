@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -79,9 +80,13 @@ def read_cached_ranges(
     unit: str,
     fetcher,
     extra_key_columns: tuple[str, ...] = (),
+    *,
+    cache_filter: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
 ) -> pd.DataFrame:
     cache_path = build_cache_path("tushare", namespace, identity)
     cache_df = read_cache_frame(cache_path)
+    if cache_filter is not None:
+        cache_df = cache_filter(cache_df)
     fetched_frames: list[pd.DataFrame] = []
     for missing_start, missing_end in plan_missing_ranges(cache_df, column, start_value, end_value, unit):
         fetched_df = fetcher(missing_start, missing_end)
