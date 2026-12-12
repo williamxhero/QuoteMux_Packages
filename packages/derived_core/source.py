@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import date
+
 import pandas as pd
 
 from platform_models import BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, HLSignalItem, NineTurnItem, ShareholderChangeItem, ShareholderCountItem, StockQuoteItem, StockStrategyFactorItem, TechnicalFactorItem, TradingCalendarItem
@@ -93,6 +95,39 @@ _STRATEGY_FACTOR_IDENTITY_JOIN_SQL = """
              and identity_rows.code = day_rows.code
              and identity_rows.listed_date <= day_rows.trade_date
              and (identity_rows.delisted_date is null or identity_rows.delisted_date > day_rows.trade_date)
+"""
+
+
+_STRATEGY_FORMAL_FINANCE_DAY = date(2026, 11, 19)
+_STRATEGY_FINANCE_PROOF_AVAILABLE_SQL = """
+    select not exists (
+        select from (values
+            ('stock_daily_financial_readable', 'pg_catalog.bool'::pg_catalog.regtype),
+            ('stock_daily_financial_read_identity_sha256', 'pg_catalog.text'::pg_catalog.regtype),
+            ('stock_daily_recovery_value_sha256', 'pg_catalog.text'::pg_catalog.regtype)
+        ) required(function_name, return_type)
+        where not exists (
+            select from pg_catalog.pg_proc p
+            join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+            where n.nspname = 'audit' and p.proname = required.function_name
+              and p.pronargs = 1 and p.proargtypes[0] = 'pg_catalog.date'::pg_catalog.regtype
+              and p.prorettype = required.return_type and p.prokind = 'f' and p.provolatile in ('s', 'i')
+              and pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+              and pg_catalog.has_function_privilege(p.oid, 'EXECUTE')
+        )
+    ) and not exists (
+        select from (values
+            ('stock_daily_financial_read_identity'),
+            ('stock_daily_financial_review'),
+            ('stock_daily_recovery_scope')
+        ) required(table_name)
+        where not exists (
+            select from pg_catalog.pg_class relation
+            join pg_catalog.pg_namespace n on n.oid = relation.relnamespace
+            where n.nspname = 'audit' and relation.relname = required.table_name
+              and pg_catalog.has_table_privilege(relation.oid, 'SELECT')
+        )
+    ) as available
 """
 
 
@@ -326,6 +361,18 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
     if actual_start == "" or actual_end == "" or actual_start > actual_end:
         raise ValueError("start_date 和 end_date 必须是有效日期，且 start_date 不得晚于 end_date")
     requested_codes = sorted({scoped_stock_code(item) for item in codes.split(",") if item.strip()})
+    readable = "false"
+    try:
+        may_read_formal_day = date.fromisoformat(actual_start) <= _STRATEGY_FORMAL_FINANCE_DAY <= date.fromisoformat(actual_end)
+    except ValueError:
+        # Retain legacy date strings accepted by PostgreSQL.
+        may_read_formal_day = True
+    if may_read_formal_day:
+        # Catalog OIDs let older and restricted roles check whether the proof is callable.
+        # Only the statement that reads the facts can use the result of the proof itself.
+        availability = query_dataframe(_STRATEGY_FINANCE_PROOF_AVAILABLE_SQL)
+        if not availability.empty and bool(availability.iloc[0]["available"]):
+            readable = f"audit.stock_daily_financial_readable(date '{_STRATEGY_FORMAL_FINANCE_DAY}')"
     frame = query_dataframe(
         f"""
         with requested_rows as (
@@ -339,6 +386,12 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
                   or (day_rows.market = 'SZSE' and left(day_rows.code, 1) in ('0', '3'))
               )
               and (%s = '' or day_rows.code = any(%s))
+        ),
+        finance_review as materialized (
+            select coalesce({readable}, false) as readable
+            where exists (
+                select from requested_rows where trade_date = date '{_STRATEGY_FORMAL_FINANCE_DAY}'
+            )
         ),
         requested_stocks as (
             select distinct market, code
@@ -458,14 +511,17 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
             order by board_rows.valid_from desc
             limit 1
         ) listing_board on true
+        left join finance_review on day_rows.trade_date = date '{_STRATEGY_FORMAL_FINANCE_DAY}'
         left join fact.stock_market_indicators_daily indicators
           on indicators.market = day_rows.market
          and indicators.code = day_rows.code
          and indicators.trade_date = day_rows.trade_date
+         and (day_rows.trade_date <> date '{_STRATEGY_FORMAL_FINANCE_DAY}' or finance_review.readable is true)
         left join fact.stock_money_flow_daily money_flow
           on money_flow.market = day_rows.market
          and money_flow.code = day_rows.code
          and money_flow.trade_date = day_rows.trade_date
+         and (day_rows.trade_date <> date '{_STRATEGY_FORMAL_FINANCE_DAY}' or finance_review.readable is true)
          left join fact.stock_price_band_daily price_band
           on price_band.market = day_rows.market
          and price_band.code = day_rows.code
