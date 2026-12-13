@@ -39,20 +39,32 @@ class ConceptDailyRepairReport(ConceptDailyReport):
 _BEIJING_MARKET_TAGS_SQL = "'BJ', 'BSE', 'BJSE', 'XBEI', 'XBSE', 'BEIJING', '北交所', '北京证券交易所'"
 
 
-def _stock_exits_sql() -> str:
+def _report_schema() -> tuple[bool, bool]:
     from quotemux.infra.db.client import query_dataframe
 
-    # Probe only the schema. Read the actual lifetimes together with the facts.
+    # Probe only the schema. Read both optional histories together with the facts.
     schema = query_dataframe("""
-        select count(*) = 5 as available
-        from pg_catalog.pg_attribute
-        where attrelid = pg_catalog.to_regclass('ref.stock') and not attisdropped
-          and (attname in ('market', 'code', 'identity_status')
-               or (attname in ('listed_date', 'delisted_date') and atttypid = 'date'::regtype))
+        select (
+            select count(*) = 5 from pg_catalog.pg_attribute
+            where attrelid = pg_catalog.to_regclass('ref.stock') and not attisdropped
+              and (attname in ('market', 'code', 'identity_status')
+                   or (attname in ('listed_date', 'delisted_date') and atttypid = 'date'::regtype))
+        ) as exits, (
+            select count(*) = 8 from pg_catalog.pg_attribute
+            where attrelid = pg_catalog.to_regclass('fact.stock_suspension_history') and not attisdropped
+              and ((attname in ('market', 'code', 'status', 'source', 'source_marker')
+                    and atttypid in ('text'::regtype, 'varchar'::regtype, 'bpchar'::regtype))
+                   or (attname in ('suspend_start_date', 'suspend_end_date', 'resume_date')
+                       and atttypid = 'date'::regtype))
+        ) as halts
     """)
     if schema.empty:
         raise RuntimeError("local concept report schema query did not complete")
-    if not schema.iloc[0]["available"]:
+    return bool(schema.iloc[0]["exits"]), bool(schema.iloc[0]["halts"])
+
+
+def _stock_exits_sql(available: bool) -> str:
+    if not available:
         return "select null::text as market, null::text as code, null::date as delisted_date where false"
 
     # An ambiguous identity cannot remove a member from the coverage denominator.
@@ -66,6 +78,31 @@ def _stock_exits_sql() -> str:
             and isfinite(listed_date) and isfinite(delisted_date)
             and listed_date < delisted_date
         )
+    """
+
+
+def _confirmed_halts_sql(available: bool) -> str:
+    if not available:
+        return "select null::text as market, null::text as code, null::date as trade_date where false"
+
+    # MarketHub verifies this marker against full-session boundaries and intraday bars.
+    # Count all overlapping records, including conflicting statuses and other sources.
+    return """
+        select h.market, h.code, h.suspend_start_date as trade_date
+        from fact.stock_suspension_history h
+        cross join arguments a
+        join fact.stock_suspension_history r
+          on (r.market, r.code) = (h.market, h.code)
+         and (r.suspend_start_date is null or r.suspend_start_date <= h.suspend_start_date)
+         and (r.suspend_end_date is null or r.suspend_end_date >= h.suspend_start_date)
+        where h.market in ('SHSE', 'SZSE')
+          and h.suspend_start_date between a.start_date and a.end_date
+          and h.suspend_start_date = h.suspend_end_date and h.resume_date is null
+          and h.status = 'suspended'
+          and h.source = 'Eastmoney.RPT_CUSTOM_SUSPEND_DATA_INTERFACE'
+          and h.source_marker = 'suspend_tfp_em_active_on_trade_date'
+        group by h.market, h.code, h.suspend_start_date
+        having count(*) = 1
     """
 
 
@@ -121,16 +158,25 @@ _EXCLUDED_REPAIR_CONCEPTS_SQL = f"""
 """
 
 
-_QUOTE_INPUTS_SQL = """
+_TRADING_MEMBERS_SQL = """
+    from member_days m
+    left join fact.stock_daily_1d d
+      on m.is_open is true and (d.market, d.code, d.trade_date) = (m.market, m.code, m.trade_date)
+    left join confirmed_halts h
+      on m.is_open is true and d.code is null
+     and (h.market, h.code, h.trade_date) = (m.market, m.code, m.trade_date)
+    where d.is_suspended is distinct from true and h.code is null
+"""
+
+
+_QUOTE_INPUTS_SQL = f"""
     select m.*, (m.is_open is true and d.code is not null) as observed,
            case when d.close > 0 and d.close < 'Infinity'::float8 then d.close end as close,
            case when d.amount > 0 and d.amount < 'Infinity'::float8 then d.amount end as amount,
            case when d.volume >= 0 and d.volume < 'Infinity'::float8 then d.volume end as volume,
            case when abs(d.pct_chg) < 'Infinity'::float8 then d.pct_chg end as pct_chg
-    from member_days m
-    left join fact.stock_daily_1d d
-      on m.is_open is true and (d.market, d.code, d.trade_date) = (m.market, m.code, m.trade_date)
-    where d.is_suspended is distinct from true and d.is_st is distinct from true
+    {_TRADING_MEMBERS_SQL}
+      and d.is_st is distinct from true
 """
 
 def _money_flow_inputs_sql(start_date: str, end_date: str) -> str:
@@ -140,10 +186,7 @@ def _money_flow_inputs_sql(start_date: str, end_date: str) -> str:
     return f"""
         money_member_days as (
             select m.*
-            from member_days m
-            left join fact.stock_daily_1d d
-              on m.is_open is true and (d.market, d.code, d.trade_date) = (m.market, m.code, m.trade_date)
-            where d.is_suspended is distinct from true
+            {_TRADING_MEMBERS_SQL}
         ),
         finance_review as materialized (
             select coalesce({readable}, false) as readable
@@ -226,10 +269,12 @@ def _read_report_frame(
         f"case when bool_or(is_open is true and {field} is null) then '{field}' end"
         for field in fields
     )
+    exits_available, halts_available = _report_schema()
     frame = query_dataframe(
         f"""
-        with stock_exits as ({_stock_exits_sql()}),
+        with stock_exits as ({_stock_exits_sql(exits_available)}),
         {_CONCEPT_MEMBER_DAYS_SQL},
+        confirmed_halts as materialized ({_confirmed_halts_sql(halts_available)}),
         {exclusions_cte}
         {inputs_sql},
         summaries as (
