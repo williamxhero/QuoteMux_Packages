@@ -884,6 +884,7 @@ def _board_quote_query_start_date(start_date: str) -> str:
 
 def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_date: str) -> pd.DataFrame:
     from quotemux.infra.db.client import query_dataframe
+    from .concept_reports import _POSITIVE_SHARE_VOLUME_SQL
 
     if concept_ids == [] or start_date == "" or end_date == "":
         return pd.DataFrame()
@@ -948,6 +949,7 @@ def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_
                 count(*) filter (where pre_close is not null) as stock_count
             from daily_rows
             group by concept_id, trade_date
+            having bool_and({_POSITIVE_SHARE_VOLUME_SQL})
         )
         select
             aggregate_rows.concept_id as board_code,
@@ -967,6 +969,7 @@ def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_
 
 def _canonical_concept_quote_snapshot_frame(concept_ids: list[str], trade_date: str) -> pd.DataFrame:
     from quotemux.infra.db.client import query_dataframe
+    from .concept_reports import _POSITIVE_SHARE_VOLUME_SQL
 
     if concept_ids == [] or trade_date == "":
         return pd.DataFrame()
@@ -1037,6 +1040,7 @@ def _canonical_concept_quote_snapshot_frame(concept_ids: list[str], trade_date: 
                 count(*) filter (where pre_close is not null) as stock_count
             from daily_rows
             group by concept_id, trade_date
+            having bool_and({_POSITIVE_SHARE_VOLUME_SQL})
         )
         select
             aggregate_rows.concept_id as board_code,
