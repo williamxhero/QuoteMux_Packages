@@ -39,8 +39,38 @@ class ConceptDailyRepairReport(ConceptDailyReport):
 _BEIJING_MARKET_TAGS_SQL = "'BJ', 'BSE', 'BJSE', 'XBEI', 'XBSE', 'BEIJING', '北交所', '北京证券交易所'"
 
 
+def _stock_exits_sql() -> str:
+    from quotemux.infra.db.client import query_dataframe
+
+    # Probe only the schema. Read the actual lifetimes together with the facts.
+    schema = query_dataframe("""
+        select count(*) = 5 as available
+        from pg_catalog.pg_attribute
+        where attrelid = pg_catalog.to_regclass('ref.stock') and not attisdropped
+          and (attname in ('market', 'code', 'identity_status')
+               or (attname in ('listed_date', 'delisted_date') and atttypid = 'date'::regtype))
+    """)
+    if schema.empty:
+        raise RuntimeError("local concept report schema query did not complete")
+    if not schema.iloc[0]["available"]:
+        return "select null::text as market, null::text as code, null::date as delisted_date where false"
+
+    # An ambiguous identity cannot remove a member from the coverage denominator.
+    return """
+        select market, code, max(delisted_date) as delisted_date
+        from ref.stock
+        where market in ('SHSE', 'SZSE')
+        group by market, code
+        having count(*) = 1 and bool_and(
+            identity_status = 'authoritative'
+            and isfinite(listed_date) and isfinite(delisted_date)
+            and listed_date < delisted_date
+        )
+    """
+
+
 _CONCEPT_MEMBER_DAYS_SQL = f"""
-    with arguments as (
+    arguments as (
         select %s::text[] as concept_ids, %s::date as start_date, %s::date as end_date
     ),
     selected_membership as (
@@ -59,10 +89,11 @@ _CONCEPT_MEMBER_DAYS_SQL = f"""
         select distinct days.day::date as trade_date, membership.concept_id, membership.name,
                         membership.market, membership.code, calendar.is_open
         from selected_membership membership
+        left join stock_exits on (stock_exits.market, stock_exits.code) = (membership.market, membership.code)
         cross join arguments a
         cross join lateral generate_series(
             greatest(a.start_date, membership.valid_from)::timestamp,
-            least(a.end_date, coalesce(membership.valid_to, a.end_date))::timestamp,
+            least(a.end_date, membership.valid_to, stock_exits.delisted_date)::timestamp,
             interval '1 day'
         ) as days(day)
         left join ref.trade_calendar calendar
@@ -197,6 +228,7 @@ def _read_report_frame(
     )
     frame = query_dataframe(
         f"""
+        with stock_exits as ({_stock_exits_sql()}),
         {_CONCEPT_MEMBER_DAYS_SQL},
         {exclusions_cte}
         {inputs_sql},
