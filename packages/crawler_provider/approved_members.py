@@ -15,6 +15,8 @@ from platform_models import BoardMemberItem
 
 CONCEPT_PROVIDER_BY_BOARD_TYPE = {"ths": "ths", "em": "eastmoney"}
 _PARTITION_COLUMNS = ("provider", "trading_date", "concept_code", "stock_code")
+_THS_CATALOG_COLUMNS = ("provider", "trading_date", "concept_code", "url_id", "constituent_count")
+_THS_ID = re.compile(r"[0-9]{6}")
 _BOARD_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 _BARE_CODE = re.compile(r"[0-9]{1,6}")
 _VENUE = r"(?:SH|SHSE|SSE|XSHG|SZ|SZSE|XSHE|BJ|BJSE|BSE|XBEI|XBSE)"
@@ -76,17 +78,19 @@ def _canonical_member_code(value: object) -> str:
     raise ValueError("invalid stock code in approved concept member partition")
 
 
-def _read_pinned_rows(raw: bytes, expected_row_count: int) -> list[dict[str, object]]:
+def _read_pinned_rows(
+    raw: bytes, expected_row_count: int, columns: tuple[str, ...] = _PARTITION_COLUMNS,
+) -> list[dict[str, object]]:
     from pyarrow import BufferReader, types
     from pyarrow.parquet import ParquetFile
 
     partition = ParquetFile(BufferReader(raw))
     schema = partition.schema_arrow
-    if any(schema.names.count(name) != 1 for name in _PARTITION_COLUMNS):
+    if any(schema.names.count(name) != 1 for name in columns):
         raise ValueError("approved concept member partition is missing its required Parquet schema")
     if partition.metadata.num_rows != expected_row_count:
         raise ValueError("approved concept member partition row count mismatch")
-    for name in _PARTITION_COLUMNS:
+    for name in columns:
         kind = schema.field(name).type
         if types.is_dictionary(kind):
             kind = kind.value_type
@@ -98,7 +102,7 @@ def _read_pinned_rows(raw: bytes, expected_row_count: int) -> list[dict[str, obj
         )
         if not valid:
             raise ValueError(f"invalid approved concept member Parquet type: {name}")
-    data = partition.read(columns=list(_PARTITION_COLUMNS))
+    data = partition.read(columns=list(columns))
     if data.num_rows != expected_row_count:
         raise ValueError("approved concept member decoded row count mismatch")
     return data.to_pylist()
@@ -152,4 +156,74 @@ def read_approved_concept_member_partition(
         items.append(BoardMemberItem(
             board_code=board_code, code=_canonical_member_code(row["stock_code"]), name="", join_date=trade_date,
         ))
+    return items
+
+
+def _verify_ths_catalog_pair(
+    rows: list[dict[str, object]], trade_date: str, board_code: str, url_id: str, member_row_count: int,
+) -> None:
+    # Both IDs occupy the same alias namespace. A collision in either direction is ambiguous.
+    seen: set[str] = set()
+    found = False
+    valid_days = (trade_date, trade_date.replace("-", ""))
+    for row in rows:
+        if row["provider"] != "ths" or str(row["trading_date"]) not in valid_days:
+            raise ValueError("THS catalog row identity mismatch")
+        code, link = str(row["concept_code"]), str(row["url_id"])
+        for identifier in (code, link):
+            if not _THS_ID.fullmatch(identifier) or identifier in seen:
+                raise ValueError("invalid or ambiguous THS catalog identifier")
+            seen.add(identifier)
+        if (code, link) == (board_code, url_id):
+            count = row["constituent_count"]
+            if type(count) is not int or count != member_row_count:
+                raise ValueError("THS catalog constituent count mismatch")
+            found = True
+    if not found:
+        raise ValueError("requested THS code and URL ID do not share a catalog row")
+
+
+def read_approved_ths_member_pair(
+    root: Path,
+    board_code: str,
+    url_id: str,
+    trade_date: str,
+    catalog_sha256: str,
+    catalog_row_count: int,
+    member_sha256: str,
+    member_row_count: int,
+) -> list[BoardMemberItem]:
+    """Bind two THS identifiers to one pinned board partition using its exact-day catalog."""
+    if board_code == url_id or not all(
+        isinstance(value, str) and _THS_ID.fullmatch(value) for value in (board_code, url_id)
+    ):
+        raise ValueError("expected two distinct six-digit THS identifiers")
+    if not isinstance(trade_date, str) or date.fromisoformat(trade_date).isoformat() != trade_date:
+        raise ValueError("THS catalog requires a canonical trade date")
+    if not isinstance(catalog_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", catalog_sha256):
+        raise ValueError("THS catalog requires a SHA-256")
+    if not all(type(count) is int and count > 0 for count in (catalog_row_count, member_row_count)):
+        raise ValueError("THS catalog and member partitions require positive row counts")
+
+    try:
+        root = root.resolve(strict=True)
+        path = (
+            root / "concept_catalog" / "provider=ths" / f"month={trade_date[:7]}"
+            / f"concept_catalog_{trade_date}.parquet"
+        )
+        raw = _read_partition_bytes(root, path)
+    except OSError as exc:
+        raise ValueError(f"cannot read approved THS catalog on {trade_date}") from exc
+    if sha256(raw).hexdigest() != catalog_sha256:
+        raise ValueError("THS catalog SHA-256 mismatch")
+    rows = _read_pinned_rows(raw, catalog_row_count, _THS_CATALOG_COLUMNS)
+    _verify_ths_catalog_pair(rows, trade_date, board_code, url_id, member_row_count)
+
+    items = read_approved_concept_member_partition(
+        root, "ths", board_code, trade_date, member_sha256, member_row_count,
+    )
+    # The reader already validated and padded bare codes. A venue prefix/suffix cannot add a member.
+    codes = {item.code[:6] if item.code[:6].isdigit() else item.code[-6:] for item in items}
+    if len(codes) != member_row_count:
+        raise ValueError("duplicate stock code in THS member partition")
     return items
