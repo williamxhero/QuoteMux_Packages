@@ -169,11 +169,23 @@ _TRADING_MEMBERS_SQL = """
 """
 
 
+# A stock volume is a count of individual shares. Use the exclusive bigint
+# bound so float8 values rounded up to 2**63 cannot pass. NULL must also
+# fail inside the legacy aggregate's bool_and.
+_POSITIVE_SHARE_VOLUME_SQL = """
+    volume is not null and volume > 0 and volume < 9223372036854775808
+    and volume = trunc(volume)
+"""
+
+
 _QUOTE_INPUTS_SQL = f"""
     select m.*, (m.is_open is true and d.code is not null) as observed,
            case when d.close > 0 and d.close < 'Infinity'::float8 then d.close end as close,
            case when d.amount > 0 and d.amount < 'Infinity'::float8 then d.amount end as amount,
-           case when d.volume >= 0 and d.volume < 'Infinity'::float8 then d.volume end as volume,
+           case when d.amount > 0 then
+                    case when {_POSITIVE_SHARE_VOLUME_SQL} then d.volume end
+                when d.volume >= 0 and d.volume < 'Infinity'::float8 then d.volume
+           end as volume,
            case when abs(d.pct_chg) < 'Infinity'::float8 then d.pct_chg end as pct_chg
     {_TRADING_MEMBERS_SQL}
       and d.is_st is distinct from true
