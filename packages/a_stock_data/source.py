@@ -20,33 +20,29 @@ import zlib
 from platform_models import StockQuoteItem
 
 TDX_PACKAGE_URL = "https://www.tdx.com.cn/products/data/data/g4day/{ymd}.zip"
-TDX_BJ_FIRST_DAY = "20220506"
-# The 2022 Beijing archives start with 87 priced rows and first reach 150 on December 21.
-TDX_BJ_150_ROWS_FIRST_DAY = "20221221"
-TDX_BJ_EARLY_MIN_STOCK_ROWS = 87
-TDX_MIN_STOCK_ROWS = {"sh": 1800, "sz": 2400, "bj": 150}
+TDX_MIN_STOCK_ROWS = {"sh": 1800, "sz": 2400}
 # Backward-compatible test/config name retained after clarifying the contract.
 TDX_MIN_PRICED = TDX_MIN_STOCK_ROWS
-_MARKETS = ("sh", "sz", "bj")
+_MARKETS = ("sh", "sz")
 
 
 def normalize_stock_code(value: object) -> str:
     text = str(value).strip().upper()
-    suffix_market = {".SH": "sh", ".XSHG": "sh", ".SZ": "sz", ".XSHE": "sz", ".BJ": "bj"}
+    suffix_market = {".SH": "sh", ".XSHG": "sh", ".SZ": "sz", ".XSHE": "sz"}
     declared = None
     for suffix, market in suffix_market.items():
         if text.endswith(suffix):
             declared = market
             text = text[:-len(suffix)]
             break
-    prefix_market = next((m for prefix, m in (("SH", "sh"), ("SZ", "sz"), ("BJ", "bj")) if text.startswith(prefix)), None)
+    prefix_market = next((m for prefix, m in (("SH", "sh"), ("SZ", "sz")) if text.startswith(prefix)), None)
     if prefix_market:
         if declared and declared != prefix_market:
             raise ValueError(f"conflicting stock market in code: {value!r}")
         declared = prefix_market
         text = text[2:]
     if not re.fullmatch(r"[0-9]{6}", text):
-        raise ValueError(f"invalid A-share stock code: {value!r}")
+        raise ValueError(f"invalid SSE/SZSE stock code: {value!r}")
     market = _market_for_code(text)
     if market is None or declared and declared != market:
         raise ValueError(f"stock market conflicts with code: {value!r}")
@@ -54,14 +50,9 @@ def normalize_stock_code(value: object) -> str:
 
 
 def _market_for_code(code: str) -> str | None:
-    # Beijing quote files also carry convertible/company bonds and indices.
-    if code.startswith(("81", "82", "899")):
-        return None
-    if code.startswith(("4", "8", "920")):
-        return "bj"
-    if code[0] == "6" or code == "888880":
+    if code.startswith("6"):
         return "sh"
-    if code[0] in "03" and not code.startswith(("395", "399")):
+    if code.startswith(("0", "3")) and not code.startswith(("395", "399")):
         return "sz"
     return None
 
@@ -120,8 +111,6 @@ def _parse_package(
         names = set(archive.namelist())
         for market in _MARKETS:
             cod_name, md1_name = f"{market}{ymd[2:]}.cod", f"{market}{ymd[2:]}.md1"
-            if market == "bj" and ymd < TDX_BJ_FIRST_DAY and cod_name not in names and md1_name not in names:
-                continue
             if cod_name not in names or md1_name not in names:
                 raise RuntimeError(f"package missing {cod_name}/{md1_name}")
             cod, md1 = archive.read(cod_name), archive.read(md1_name)
@@ -153,10 +142,7 @@ def _parse_package(
                     "high": round(high, 4), "low": round(low, 4), "close": round(close, 4),
                     "volume": int(volume), "amount": round(amount, 2),
                 })
-            minimum = TDX_MIN_STOCK_ROWS[market]
-            if market == "bj" and TDX_BJ_FIRST_DAY <= ymd < TDX_BJ_150_ROWS_FIRST_DAY:
-                minimum = min(minimum, TDX_BJ_EARLY_MIN_STOCK_ROWS)
-            if len(rows) - before < minimum:
+            if len(rows) - before < TDX_MIN_STOCK_ROWS[market]:
                 raise RuntimeError(f"{market} has too few priced stock rows: {len(rows) - before}")
     return rows
 
@@ -228,7 +214,7 @@ def _day_rows(ymd: str) -> dict[str, dict[str, Any]]:
 
 
 def get_stock_daily_snapshot_full(trade_date: str | date | datetime) -> list[StockQuoteItem]:
-    """Return all stock rows from the official TDX package for one exact date."""
+    """Return SSE/SZSE stock rows from the official TDX package for one exact date."""
     day = _normalize_date(trade_date)
     ymd = day.replace("-", "")
     url, content = _cached_package(ymd)
@@ -264,7 +250,7 @@ def get_stock_quotes(
     codes: list[str], freq: str, trade_date: str, start_date: str, end_date: str,
     start_time: str, end_time: str, count: int | None, adjust: str,
 ) -> list[StockQuoteItem]:
-    """Fetch exact-date full-market TDX daily bars and filter requested codes."""
+    """Fetch exact-date SSE/SZSE TDX daily bars for the requested codes."""
     del start_time, end_time
     if freq != "1d":
         return []
