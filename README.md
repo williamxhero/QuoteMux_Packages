@@ -46,3 +46,21 @@ python -m quotemux_packages.phields_l2_archive ./trades ./ticker_calendar.parque
 ## 这不是主体安装入口
 
 请使用 AI 安装并跑通本项目（通过 [MarketHub](https://github.com/williamxhero/MarketHub) 仓库安装），提示词示例：“阅读 https://github.com/williamxhero/MarketHub/AIREADME.md 并在本机 D:\MarketHub\ 目录中安装这个项目”
+
+## SuperMind 定日指标离线复核
+
+安装本仓分发包后，可用以下接口复核 2026-11-19 的沪深普通 A 股。输入仅支持本次固定的两份 SuperMind 八日研究导出，顺序为不复权行情、估值。使用前请确认数据使用权限。模块先检查压缩文件 SHA-256，再核对证券、日期和停牌状态。无网络请求或数据库写入。
+
+```python
+from pathlib import Path
+from quotemux_packages.supermind_archive import review
+
+quotes = Path("mh41-eight-turn-75feebdda0be.csv.gz").read_bytes()
+valuations = Path("mh41-eight-valuation-20261216.csv.gz").read_bytes()
+result = review(quotes, valuations)
+print(result["sha256"], {key: len(rows) for key, rows in result["differences"].items()})
+```
+
+`result["csv"]` 为按证券排序的 5,216 行本地复算结果（UTF-8、LF、有表头）。第三个可选参数为待核 CSV 的原始字节，任何差异都会报错。`origins` 为两份原件去掉表头后从零开始的数据行号。`differences` 按字段列出与供应商原报值精确比较有差异的证券。
+
+总股本与流通股本以万股计，保留四位。两项市值用对应股数乘 A 股当日收盘价，以万元计，保留六位。换手率为当日成交股数除以当日流通股数，按百分数四舍五入至四位。该算法可能与原报计价范围或生效时间不同。结果仅供本地核对，不作为供应商直出、使用授权、目标日可得性证明或生产审批。
