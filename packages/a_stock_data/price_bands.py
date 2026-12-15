@@ -17,7 +17,6 @@ from .source import _cached_package, _market_records, _normalize_date, _stock_ma
 _NO_LIMIT = {
     "sh": (999999.9, 0.0001),
     "sz": (999999999.9999, 0.01),
-    "bj": (99999.99, 0.0),
 }
 
 
@@ -67,11 +66,11 @@ def _parse_price_band(block: bytes, market: str, code: str, day: str) -> TdxPric
 
 def _requested_markets(markets_by_code: Mapping[str, str]) -> dict[str, set[str]]:
     if not markets_by_code:
-        raise ValueError("TDX price-band snapshots require an explicit A-share membership")
+        raise ValueError("TDX price-band snapshots require an explicit SSE/SZSE membership")
     requested: dict[str, set[str]] = {}
     for raw_code, market in markets_by_code.items():
         code = normalize_stock_code(raw_code)
-        if market not in _NO_LIMIT or not _stock_market(market, code):
+        if not isinstance(market, str) or not _stock_market(market, code):
             raise ValueError(f"Invalid TDX stock and market: {raw_code} {market}")
         codes = requested.setdefault(market, set())
         if code in codes:
@@ -83,9 +82,9 @@ def _requested_markets(markets_by_code: Mapping[str, str]) -> dict[str, set[str]
 def get_stock_price_band_snapshot(
     trade_date: str | date | datetime, markets_by_code: Mapping[str, str],
 ) -> list[TdxPriceBandObservation]:
-    """Return decoded bands for every requested A-share in the post-close archive.
+    """Return decoded bands for every requested SSE/SZSE stock in the post-close archive.
 
-    Use a target-date A-share membership with markets sh, sz or bj. The archive
+    Use a target-date membership with markets sh or sz. The archive
     can include placeholders for future issues and quotes for other products.
     An unrecognized or missing requested row makes the snapshot incomplete.
     Each row carries the SHA-256 of the same source archive used for decoding.
