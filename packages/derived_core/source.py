@@ -9,6 +9,13 @@ from quotemux.index_scope import is_bse_market
 from quotemux.stock_scope import scoped_stock_code
 
 from .._stock_scope import a_stock_condition_sql, a_stock_market_for_code
+from .dated_stock_identity import (
+    dated_identity_join_sql,
+    dated_stock_schema,
+    independent_halt_sql,
+    ordinary_a_stock_sql,
+    reviewed_actions_ctes,
+)
 
 
 def _stock_identity(code: object, *markets: object) -> str:
@@ -83,17 +90,8 @@ BOARD_STOCK_INDUSTRY_MAP = {
 }
 
 
-_STRATEGY_FACTOR_IDENTITY_JOIN_SQL = """
-            join ref.stock identity_rows
-              on identity_rows.market = day_rows.market
-             and identity_rows.code = day_rows.code
-             and identity_rows.listed_date <= day_rows.trade_date
-             and (identity_rows.delisted_date is null or identity_rows.delisted_date > day_rows.trade_date)
-"""
-
-
 # The strict host checks this before invoking the installed strategy handler.
-STRATEGY_WINDOW_FINANCE_REVIEW_REVISION = 1
+STRATEGY_WINDOW_FINANCE_REVIEW_REVISION = 2
 _FORMAL_FINANCE_DAY = date(2026, 11, 19)
 _FORMAL_FINANCE_PROOF_AVAILABLE_SQL = """
     select not exists (
@@ -129,6 +127,27 @@ _FORMAL_FINANCE_PROOF_AVAILABLE_SQL = """
 """
 
 
+_FORMAL_FINANCE_SCOPE_SQL = """
+    exists (
+        select from pg_catalog.pg_constraint marker
+        join pg_catalog.pg_class relation on relation.oid = marker.conrelid
+        join pg_catalog.pg_namespace schema on schema.oid = relation.relnamespace
+        join pg_catalog.pg_attribute scope_column on scope_column.attrelid = relation.oid
+            and scope_column.attnum = any(marker.conkey)
+        where schema.nspname = 'audit' and relation.relname = 'stock_daily_financial_review'
+          and marker.conname = 'stock_daily_financial_scope_v2' and marker.contype = 'c'
+          and scope_column.attname = 'market_scope' and not scope_column.attisdropped
+          and pg_catalog.pg_get_expr(marker.conbin, marker.conrelid)
+              = $scope$(NOT (market_scope IS DISTINCT FROM 'shsz_ordinary_a_v2'::text))$scope$
+    )
+    and exists (
+        select from audit.stock_daily_financial_review receipt
+        where to_jsonb(receipt)->>'trade_date' = '2026-11-19'
+          and to_jsonb(receipt)->>'market_scope' = 'shsz_ordinary_a_v2'
+    )
+"""
+
+
 def _formal_finance_readable_sql(start_date: str, end_date: str) -> str:
     from quotemux.infra.db.client import query_dataframe
 
@@ -142,7 +161,10 @@ def _formal_finance_readable_sql(start_date: str, end_date: str) -> str:
         # result of the approval belongs in the same statement as the facts.
         availability = query_dataframe(_FORMAL_FINANCE_PROOF_AVAILABLE_SQL)
         if not availability.empty and bool(availability.iloc[0]["available"]):
-            return f"audit.stock_daily_financial_readable(date '{_FORMAL_FINANCE_DAY}')"
+            return (
+                f"case when {_FORMAL_FINANCE_SCOPE_SQL} "
+                f"then audit.stock_daily_financial_readable(date '{_FORMAL_FINANCE_DAY}') else false end"
+            )
     return "false"
 
 
@@ -376,20 +398,33 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
     if actual_start == "" or actual_end == "" or actual_start > actual_end:
         raise ValueError("start_date 和 end_date 必须是有效日期，且 start_date 不得晚于 end_date")
     requested_codes = sorted({scoped_stock_code(item) for item in codes.split(",") if item.strip()})
+    if "000000" in requested_codes:
+        raise ValueError("000000 不是普通 A 股")
+    catalog_available, actions_available, halts_available = dated_stock_schema()
+    review_ctes = reviewed_actions_ctes(actions_available, "scope.trade_date <= (select last_day from query_bounds)")
+    identity_join = dated_identity_join_sql("day_rows", catalog_available)
+    independently_halted = independent_halt_sql("day_rows", halts_available)
+    is_open = """(
+        select count(*) = 1 and bool_and(calendar.is_open is true)
+        from ref.trade_calendar calendar
+        where calendar.exchange = 'SHSE' and calendar.trade_date = day_rows.trade_date
+    )"""
     readable = _formal_finance_readable_sql(actual_start, actual_end)
     frame = query_dataframe(
         f"""
-        with requested_rows as (
-            select day_rows.*
+        with query_bounds as (
+            select %s::date as first_day, %s::date as last_day, %s::text[] as codes
+        ), {review_ctes},
+        requested_rows as (
+            select day_rows.*, ({independently_halted}) as independently_halted
             from fact.stock_daily_1d day_rows
-            {_STRATEGY_FACTOR_IDENTITY_JOIN_SQL}
-            where day_rows.trade_date between %s::date and %s::date
-              and day_rows.code ~ '^[0-9]{{6}}$'
-              and (
-                  (day_rows.market = 'SHSE' and left(day_rows.code, 1) = '6')
-                  or (day_rows.market = 'SZSE' and left(day_rows.code, 1) in ('0', '3'))
-              )
-              and (%s = '' or day_rows.code = any(%s))
+            cross join query_bounds bounds
+            {identity_join}
+            where day_rows.trade_date between bounds.first_day and bounds.last_day
+              and {ordinary_a_stock_sql('day_rows')}
+              and identity.state = 'active'
+              and {is_open}
+              and (cardinality(bounds.codes) = 0 or day_rows.code = any(bounds.codes))
         ),
         finance_review as materialized (
             select coalesce({readable}, false) as readable
@@ -405,11 +440,16 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
             select history_rows.*
             from requested_stocks stocks
             cross join lateral (
-                select day_rows.*
+                select day_rows.*, false as independently_halted
                 from fact.stock_daily_1d day_rows
+                {identity_join}
                 where day_rows.market = stocks.market
                   and day_rows.code = stocks.code
-                  and day_rows.trade_date < %s::date
+                  and day_rows.trade_date < (select first_day from query_bounds)
+                  and identity.state = 'active'
+                  and {is_open}
+                  and day_rows.is_suspended is distinct from true
+                  and not ({independently_halted})
                 order by day_rows.trade_date desc
                 limit 39
             ) history_rows
@@ -417,7 +457,8 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
         window_rows as (
             select * from seed_rows
             union all
-            select * from requested_rows
+            select day_rows.* from requested_rows day_rows
+            where day_rows.is_suspended is distinct from true and not day_rows.independently_halted
         ),
         calculated_rows as (
             select
@@ -464,17 +505,17 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
                 else money_flow.active_buy_amount / (indicators.float_mv * 10000.0)
             end as active_buy_amount_proportion_all,
             day_rows.volume as volume_shares,
-            day_rows.mean_volume_5d_shares,
+            calculated.mean_volume_5d_shares,
             case
-                when day_rows.mean_volume_5d_shares is null or indicators.free_share is null or indicators.free_share = 0 then null
-                else day_rows.mean_volume_5d_shares / (indicators.free_share * 10000.0)
+                when calculated.mean_volume_5d_shares is null or indicators.free_share is null or indicators.free_share = 0 then null
+                else calculated.mean_volume_5d_shares / (indicators.free_share * 10000.0)
             end as mean_volume_5d_to_free_float_shares,
-            day_rows.ma10,
-            day_rows.ma20,
-             day_rows.ma40,
-             day_rows.ma10_qfq,
-             day_rows.ma20_qfq,
-             day_rows.ma40_qfq,
+            calculated.ma10,
+            calculated.ma20,
+             calculated.ma40,
+             calculated.ma10_qfq,
+             calculated.ma20_qfq,
+             calculated.ma40_qfq,
              coalesce(financial.formula_version, '') as financial_formula_version,
              coalesce(financial.announcement_date::text, '') as financial_announcement_date,
              coalesce(financial.report_period::text, '') as financial_report_period,
@@ -491,7 +532,7 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
              financial.basic_eps_latest_capital_lf_qoq_consec_min_3q,
              financial.net_profit_deducted_ttm_qoq_consec_min_3q,
             coalesce(day_rows.is_st, false) as is_st,
-            coalesce(day_rows.is_suspended, false) as is_suspended,
+            (coalesce(day_rows.is_suspended, false) or day_rows.independently_halted) as is_suspended,
             price_band.upper_limit,
             price_band.lower_limit,
             case
@@ -504,7 +545,9 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
                 when day_rows.close > price_band.upper_limit or day_rows.close < price_band.lower_limit then 'outside_band'
                 else 'inside_band'
             end as price_band_state
-        from calculated_rows day_rows
+        from requested_rows day_rows
+        left join calculated_rows calculated
+          on (calculated.market, calculated.code, calculated.trade_date)=(day_rows.market, day_rows.code, day_rows.trade_date)
         left join lateral (
             select board_rows.listing_board
             from fact.stock_listing_board_history board_rows
@@ -525,6 +568,7 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
           on money_flow.market = day_rows.market
          and money_flow.code = day_rows.code
          and money_flow.trade_date = day_rows.trade_date
+         and not day_rows.independently_halted
          and (day_rows.trade_date <> date '{_FORMAL_FINANCE_DAY}' or finance_review.readable is true)
          left join fact.stock_price_band_daily price_band
           on price_band.market = day_rows.market
@@ -564,10 +608,9 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
                  limit 12
              ) recent
          ) financial_3y on true
-        where day_rows.trade_date between %s::date and %s::date
         order by day_rows.trade_date, day_rows.code
         """,
-        (actual_start, actual_end, ",".join(requested_codes), requested_codes, actual_start, actual_start, actual_end),
+        (actual_start, actual_end, requested_codes),
     )
     if frame.empty:
         return []
