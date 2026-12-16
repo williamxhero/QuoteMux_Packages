@@ -13,6 +13,8 @@ from quotemux.infra.common import build_time_bounds, format_datetime_value, norm
 from quotemux.runtime_core.quality import calibrate_quote_units
 from quotemux.infra.provider_runtime.core import call_provider_api
 from platform_models import IndexMemberItem, IndexQuoteItem, StockQuoteItem
+from .._stock_rows import scoped_constituent_code
+from .._stock_scope import member_index_code
 
 import sys
 _saved_paths = [path for path in sys.path if "quotemux_packages" in path or ("packages" in path and "site-packages" not in path and "dist-packages" not in path)]
@@ -485,7 +487,8 @@ def get_index_quotes(index_codes: list[str], freq: str, trade_date: str, start_d
 
 def get_index_members(index_code: str, trade_date: str) -> list[IndexMemberItem]:
     del trade_date
-    block_name = INDEX_MEMBER_NAME_MAP.get(normalize_index_code(index_code), "")
+    normalized = member_index_code(index_code)
+    block_name = INDEX_MEMBER_NAME_MAP.get(normalized, "")
     if block_name == "":
         return []
     result = _call_mootdx("quotes.block", lambda client: client.block())
@@ -498,10 +501,13 @@ def get_index_members(index_code: str, trade_date: str) -> list[IndexMemberItem]
         return []
     items: list[IndexMemberItem] = []
     for _, row in filtered.iterrows():
+        code = scoped_constituent_code(row, ("code", "symbol"))
+        if not code:
+            continue
         items.append(
             IndexMemberItem(
-                index_code=normalize_index_code(index_code),
-                code=str(row["code"]).zfill(6),
+                index_code=normalized,
+                code=code,
                 name="",
                 weight=None,
                 trade_date="",

@@ -9,7 +9,12 @@ import duckdb
 from platform_models import BoardCatalogItem, BoardMemberItem, BoardQuoteItem, LimitOrderAmountItem
 from quotemux.infra.provider_config import get_provider_config_value
 
-from .approved_members import CONCEPT_PROVIDER_BY_BOARD_TYPE, concept_member_partition_path
+from .approved_members import (
+    CONCEPT_PROVIDER_BY_BOARD_TYPE,
+    _MEMBER_VENUE_FIELDS,
+    _member_stock_identity,
+    concept_member_partition_path,
+)
 
 
 DEFAULT_WAREHOUSE_ROOT = "/data/crawler-provider/data/warehouse"
@@ -86,8 +91,11 @@ def _read_concept_member_rows(path: Path, partition_provider: str) -> list[tuple
     with duckdb.connect(database=":memory:", read_only=False) as connection:
         # Hive inference can hide a conflicting provider stored in the file.
         partition = connection.read_parquet(path.as_posix(), hive_partitioning=False)
-        columns = "trading_date, concept_code, stock_code"
-        if any(name.casefold() == "provider" for name in partition.columns):
+        fields = {name.casefold() for name in partition.columns}
+        columns = ", ".join(("trading_date", "concept_code", "stock_code", *(
+            name for name in _MEMBER_VENUE_FIELDS if name in fields
+        )))
+        if "provider" in fields:
             return partition.project(f"provider, {columns}").fetchall()
         return [(partition_provider, *row) for row in partition.project(columns).fetchall()]
 
@@ -389,17 +397,20 @@ def get_concept_members(concept_id: str, trade_date: str) -> list[BoardMemberIte
         if not partition_day:
             continue
         rows = _read_concept_member_rows(path, provider)
-        for row in rows:
+        for row_provider, row_date, row_concept_code, stock_code, *venues in rows:
             if (
-                str(row[0]).strip() != provider
-                or _date_text(str(row[1])) != partition_day
-                or str(row[2]).strip() != concept_code
+                str(row_provider).strip() != provider
+                or _date_text(str(row_date)) != partition_day
+                or str(row_concept_code).strip() != concept_code
             ):
+                raise ValueError("concept member partition row identity mismatch")
+            _, code, is_a_stock = _member_stock_identity(stock_code, *venues)
+            if not is_a_stock:
                 continue
             items.append(
                 BoardMemberItem(
                     board_code=concept_code,
-                    code=str(row[3]).zfill(6),
+                    code=code,
                     name="",
                     join_date=partition_day,
                 )

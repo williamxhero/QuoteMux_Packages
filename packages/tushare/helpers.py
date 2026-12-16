@@ -9,7 +9,20 @@ from quotemux.infra.cache.store import build_cache_path, merge_cache_frame, norm
 from quotemux.infra.common import format_date_value
 from quotemux.infra.config import DATE_FORMAT
 
+from .._stock_rows import scoped_constituent_code
 from .rate_limit import call_tushare_api
+
+
+def constituent_code(row: pd.Series) -> str:
+    code = row.get("con_code")
+    if not pd.api.types.is_scalar(code) or pd.isna(code) or not str(code).strip():
+        return ""
+    fields = ("con_code", "stock_code", "stock_ts_code")
+    # THS member tables use ts_code for the parent board.
+    tag = str(row.get("ts_code", "")).strip().upper()
+    if not (len(tag) == 9 and tag[:6].isascii() and tag[:6].isdigit() and tag.endswith(".TI")):
+        fields += ("ts_code",)
+    return scoped_constituent_code(row, fields)
 
 
 def query_frame(api_name: str, **kwargs: object) -> pd.DataFrame:

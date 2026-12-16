@@ -16,6 +16,8 @@ from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES, intraday_quote_cache_ne
 from platform_models import AdjFactorItem, BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, BSECodeMappingItem, ExpressItem, ForecastItem, IndexCatalogItem, IndexMemberItem, IndexQuoteItem, MarketCapitalFlowItem, NameHistoryItem, ShareholderChangeItem, StockBasicInfo, StockFinancialStatementItem, StockMarginItem, StockMoneyFlowItem, StockQuoteItem, TechnicalFactorItem, TradingCalendarItem, TradingSessionItem
 from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts, stock_market_name
 from .._stock_rows import STOCK_CODE_FIELDS, requested_stock_codes, scoped_stock_row_code
+from .._stock_scope import member_index_code
+from .helpers import constituent_code
 from .rate_limit import call_tushare_api
 
 import sys
@@ -46,6 +48,7 @@ TS_FREQ_MAP = {
     "1mo": "M",
 }
 TS_INDEX_MARKETS = ("CSI", "SSE", "SZSE", "SW", "CICC", "OTH")
+CONSTITUENT_SCOPE = "shsz_a_v1"
 TS_STOCK_LIST_STATUS = ("L", "D", "P")
 STOCK_BASIC_COLUMNS = (
     "ts_code",
@@ -624,14 +627,17 @@ def _fetch_board_members_frame(board_code: str, output_board_code: str = "") -> 
         if column not in work.columns:
             work[column] = ""
     work["board_code"] = output_board_code or ts_code.split(".", 1)[0]
-    work["code"] = work["con_code"].map(normalize_stock_code)
+    work["code"] = work.apply(constituent_code, axis=1)
+    work = work[work["code"] != ""].copy()
     work["name"] = work["con_name"].fillna("").astype(str)
     return work[["board_code", "code", "name", "weight", "in_date", "out_date"]]
 
 
 def _load_board_members_frame(board_code: str) -> pd.DataFrame:
     normalized, provider_code = _resolve_board_code_pair(board_code)
-    cache_path = build_cache_path("tushare", ["boards", "members"], {"board_code": normalized})
+    cache_path = build_cache_path(
+        "tushare", ["boards", "members"], {"board_code": normalized, "constituent_scope": CONSTITUENT_SCOPE},
+    )
     cache_df = read_cache_frame(cache_path)
     if cache_df.empty:
         fetched_df = _fetch_board_members_frame(provider_code, normalized)
@@ -796,7 +802,7 @@ def get_industry_member_history(board_code: str, start_date: str, end_date: str)
     end_text = _to_tushare_date(end_date)
     items: list[BoardMemberHistoryItem] = []
     for _, row in frame.iterrows():
-        code = normalize_stock_code(str(row.get("con_code", "")))
+        code = constituent_code(row)
         in_date = format_date_value(row.get("in_date"))
         out_date = format_date_value(row.get("out_date"))
         if code == "":
@@ -1157,7 +1163,7 @@ def _fetch_index_members_frame(index_code: str, start_value: str, end_value: str
     if pro is None:
         return pd.DataFrame()
     try:
-        df = call_tushare_api("index_weight", pro.index_weight, index_code=_tushare_index_code(index_code), start_date=start_value, end_date=end_value)
+        df = call_tushare_api("index_weight", pro.index_weight, index_code=_tushare_index_code(member_index_code(index_code)), start_date=start_value, end_date=end_value)
     except Exception:
         return pd.DataFrame()
     if df is None or df.empty:
@@ -1166,14 +1172,16 @@ def _fetch_index_members_frame(index_code: str, start_value: str, end_value: str
     for column in ["index_code", "con_code", "trade_date", "weight"]:
         if column not in work.columns:
             work[column] = None
-    work["index_code2"] = work["index_code"].map(normalize_index_code)
-    work["code"] = work["con_code"].map(normalize_stock_code)
+    work["index_code2"] = work["index_code"].map(member_index_code)
+    work["code"] = work.apply(constituent_code, axis=1)
+    work = work[(work["index_code2"] == member_index_code(index_code)) & (work["code"] != "")].copy()
     work["trade_date2"] = work["trade_date"].fillna("").astype(str)
     return work[["index_code2", "code", "trade_date2", "weight"]]
 
 
 def get_index_members(index_code: str, trade_date: str) -> list[IndexMemberItem]:
-    normalized = normalize_index_code(index_code)
+    if not member_index_code(index_code):
+        return []
     actual_trade_date = format_date_value(trade_date)
     if actual_trade_date:
         target_day = datetime.strptime(actual_trade_date, "%Y-%m-%d")
@@ -1183,7 +1191,9 @@ def get_index_members(index_code: str, trade_date: str) -> list[IndexMemberItem]
     else:
         end_text = datetime.now().strftime(DATE_FORMAT)
         start_value = (datetime.now() - timedelta(days=370)).strftime(DATE_FORMAT)
-    cache_path = build_cache_path("tushare", ["indexes", "members"], _index_cache_identity(index_code))
+    cache_path = build_cache_path(
+        "tushare", ["indexes", "members"], {**_index_cache_identity(index_code), "constituent_scope": CONSTITUENT_SCOPE},
+    )
     cache_df = read_cache_frame(cache_path)
     missing_ranges = plan_missing_ranges(cache_df, "trade_date2", start_value, end_text, "day")
     fetched_frames: list[pd.DataFrame] = []

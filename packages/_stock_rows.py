@@ -7,6 +7,8 @@ import pandas as pd
 from quotemux.infra.common import split_csv
 from quotemux.stock_scope import scoped_stock_code, scoped_stock_item_code
 
+from ._stock_scope import a_stock_market_for_code
+
 
 _VENUE_FIELDS = {
     "exchange": "exchange",
@@ -82,3 +84,11 @@ def scoped_stock_row_code(
     except ValueError:
         return ""
     return code
+
+
+def scoped_constituent_code(row: pd.Series | Mapping[str, object], code_fields: tuple[str, ...]) -> str:
+    """Recognize an ordinary A share before discarding the observed market or code spelling."""
+    if any(_text(row.get(field)).upper() in {"B股", "B股板", "CDR"} for field in _VENUE_FIELDS):
+        return ""
+    code = scoped_stock_row_code(row, code_fields)
+    return code if a_stock_market_for_code(code) is not None else ""

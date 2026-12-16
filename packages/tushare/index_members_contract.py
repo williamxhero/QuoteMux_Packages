@@ -16,11 +16,10 @@ from platform_models.migration_contracts import (
     MigrationRecord,
 )
 from platform_models.provider_contracts import canonical_json_sha256
-from quotemux.infra.common import (
-    normalize_index_code,
-    normalize_stock_code,
-)
 from quotemux_packages.tushare.migration_errors import TushareMigrationError
+
+from .._stock_scope import member_index_code
+from .helpers import constituent_code
 
 
 SOURCE = "tushare_index_weight"
@@ -37,6 +36,8 @@ def query_index_members(
     from quotemux_packages.tushare.rate_limit import call_tushare_api
     from quotemux_packages.tushare.source import _tushare_index_code, get_ts_pro
 
+    if not member_index_code(request.index_code):
+        raise TushareMigrationError("contract_error", "该指数不提供沪深 A 股成分审核")
     pro = get_ts_pro()
     if pro is None:
         raise TushareMigrationError(
@@ -46,7 +47,7 @@ def query_index_members(
         frame = call_tushare_api(
             "index_weight",
             pro.index_weight,
-            index_code=_tushare_index_code(request.index_code),
+            index_code=_tushare_index_code(member_index_code(request.index_code)),
             start_date=request.range_start.replace("-", ""),
             end_date=request.range_end.replace("-", ""),
         )
@@ -107,13 +108,14 @@ def _record(
     raw_projection = {
         str(key): _canonical_value(value) for key, value in row.to_dict().items()
     }
-    actual_index = normalize_index_code(str(row["index_code"]))
-    requested_index = normalize_index_code(request.index_code)
+    actual_index = member_index_code(row["index_code"])
+    requested_index = member_index_code(request.index_code)
     if actual_index != requested_index:
         raise TushareMigrationError("contract_error", "index_code 与请求不匹配")
-    code = normalize_stock_code(str(row["con_code"]))
+    # This contract signs a complete observation. A mixed response cannot be returned as a smaller signed page.
+    code = constituent_code(row)
     if code == "":
-        raise TushareMigrationError("parse_error", "con_code 无法标准化")
+        raise TushareMigrationError("parse_error", "con_code 无法确认沪深普通 A 股身份")
     as_of_date = _date_text(row["trade_date"])
     if not request.range_start <= as_of_date <= request.range_end:
         raise TushareMigrationError("contract_error", "trade_date 超出请求范围")
