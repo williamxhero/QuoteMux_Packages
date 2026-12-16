@@ -1,7 +1,8 @@
 ﻿from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from math import isfinite
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -12,8 +13,8 @@ from quotemux.infra.common import build_time_bounds, format_date_value, format_d
 from quotemux.runtime_core.quality import calibrate_quote_units
 from quotemux.infra.provider_runtime.core import call_provider_api
 from platform_models import BoardQuoteItem, DragonTigerItem, ExpressItem, ShareholderCountItem, StockFinanceIndicatorItem, IndexMemberItem, IndexQuoteItem, StockQuoteItem
-from .._stock_rows import requested_stock_code, scoped_constituent_code, scoped_stock_row_code
-from .._stock_scope import member_index_code
+from .._stock_rows import STOCK_CODE_FIELDS, requested_stock_code, scoped_constituent_code, scoped_stock_row_code
+from .._stock_scope import a_stock_market_for_code, member_index_code
 
 import sys
 _saved_paths = [path for path in sys.path if "quotemux_packages" in path or ("packages" in path and "site-packages" not in path and "dist-packages" not in path)]
@@ -49,6 +50,7 @@ EFINANCE_ADJUST_MAP = {
 }
 DEFAULT_LOOKBACK_DAYS = 30
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+_SNAPSHOT_MARKETS = {"SHSE": ("沪A", "1"), "SZSE": ("深A", "0")}
 
 
 @dataclass(frozen=True)
@@ -58,31 +60,80 @@ class CurrentStockPriceSnapshot:
     source_time: str
 
 
-def _snapshot_timestamp(value: object, effective_now: datetime) -> str:
-    parsed = pd.to_datetime(value, errors="coerce")
-    if pd.isna(parsed):
-        return ""
-    current = parsed.to_pydatetime()
+def _shanghai_datetime(value: str) -> datetime:
+    current = datetime.fromisoformat(value)
     if current.tzinfo is None:
-        current = current.replace(tzinfo=SHANGHAI)
-    return current.astimezone(SHANGHAI).isoformat()
+        return current.replace(tzinfo=SHANGHAI)
+    return current.astimezone(SHANGHAI)
+
+
+def _snapshot_dates(row: pd.Series) -> tuple[date, datetime | None] | None:
+    reported_day = row.get("最新交易日")
+    updated_value = row.get("更新时间")
+    try:
+        trade_day = _shanghai_datetime(str(reported_day).strip()).date() if pd.notna(reported_day) else None
+        if pd.isna(updated_value):
+            return (trade_day, None) if trade_day is not None else None
+        stamp = str(updated_value).strip()
+        if "T" not in stamp and " " not in stamp:
+            return None
+        # eFinance builds the naive update timestamp with datetime.fromtimestamp, using local time.
+        updated_at = datetime.fromisoformat(stamp).astimezone(SHANGHAI)
+    except (ValueError, OverflowError):
+        return None
+    updated_day = updated_at.date()
+    if trade_day is not None and trade_day != updated_day:
+        return None
+    return updated_day, updated_at
+
+
+def _snapshot_stock_code(row: pd.Series) -> str:
+    code = scoped_constituent_code(row, STOCK_CODE_FIELDS)
+    market = a_stock_market_for_code(code)
+    if market is None:
+        return ""
+    market_type, market_number = _SNAPSHOT_MARKETS[market]
+    evidence = {
+        field: _text_value(row.get(field)).strip()
+        for field in ("市场类型", "市场编号", "行情ID")
+    }
+    evidence["市场编号"] = evidence["市场编号"].removesuffix(".0")
+    expected = {"市场类型": market_type, "市场编号": market_number, "行情ID": f"{market_number}.{code}"}
+    if not any(evidence.values()) or any(value and value != expected[field] for field, value in evidence.items()):
+        return ""
+    return code
+
+
+def _fetch_stock_snapshot() -> pd.DataFrame:
+    _require_available()
+    return _call_ef("stock.get_realtime_quotes", ef.stock.get_realtime_quotes, "沪深A股")
 
 
 def get_current_stock_price_snapshots(codes: list[str], effective_now: str) -> list[CurrentStockPriceSnapshot]:
     """Fetch eFinance's realtime snapshot solely for independent price validation."""
-    parsed_now = datetime.fromisoformat(effective_now.replace("Z", "+00:00"))
-    result = _call_ef("stock.get_realtime_quotes", ef.stock.get_realtime_quotes, None)
+    requested = {
+        code for raw in codes
+        if isinstance(raw, str) and (code := requested_stock_code(raw)) and a_stock_market_for_code(code)
+    }
+    if not requested:
+        return []
+    now = _shanghai_datetime(effective_now)
+    result = _fetch_stock_snapshot()
     if result is None or result.empty:
         return []
-    requested = {normalize_stock_code(code) for code in codes if normalize_stock_code(code)}
     snapshots: list[CurrentStockPriceSnapshot] = []
     for _, row in result.iterrows():
-        code = normalize_stock_code(str(row.get("代码", "")))
+        code = _snapshot_stock_code(row)
         price = _float_value(row.get("最新价", row.get("收盘")))
-        if code not in requested or price is None or price <= 0:
+        if code not in requested or price is None or not isfinite(price) or price <= 0:
             continue
-        source_time = _snapshot_timestamp(row.get("更新时间", row.get("最新交易日")), parsed_now)
-        snapshots.append(CurrentStockPriceSnapshot(code=code, price=price, source_time=source_time))
+        dates = _snapshot_dates(row)
+        if dates is None:
+            continue
+        trade_day, updated_at = dates
+        if trade_day != now.date() or updated_at is None or updated_at > now:
+            continue
+        snapshots.append(CurrentStockPriceSnapshot(code=code, price=price, source_time=updated_at.isoformat()))
     return sorted(snapshots, key=lambda item: item.code)
 
 
@@ -179,14 +230,6 @@ def _period_candidates(report_period: str, start_period: str, end_period: str) -
             if start_dt <= current <= end_dt:
                 rows.append(current.strftime("%Y-%m-%d"))
     return rows
-
-
-def _snapshot_trade_date(row: pd.Series, fallback_date: str) -> str:
-    if "最新交易日" in row and pd.notna(row["最新交易日"]):
-        return format_date_value(row["最新交易日"])
-    if "更新时间" in row and pd.notna(row["更新时间"]):
-        return format_date_value(row["更新时间"])
-    return fallback_date
 
 
 def _resolve_time_window(
@@ -485,17 +528,20 @@ def get_index_members(index_code: str, trade_date: str) -> list[IndexMemberItem]
 
 
 def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
-    actual_trade_date = format_date_value(trade_date)
-    if actual_trade_date == "":
+    try:
+        actual_trade_date = date.fromisoformat(format_date_value(trade_date))
+    except ValueError:
         return []
-    result = _call_ef("stock.get_realtime_quotes", ef.stock.get_realtime_quotes, None)
+    result = _fetch_stock_snapshot()
     if result is None or result.empty:
         return []
     items: list[StockQuoteItem] = []
     for _, row in result.iterrows():
-        code = normalize_stock_code(str(row.get("代码", "")))
-        row_trade_date = _snapshot_trade_date(row, actual_trade_date)
-        if code == "" or row_trade_date != actual_trade_date:
+        code = _snapshot_stock_code(row)
+        if not code:
+            continue
+        dates = _snapshot_dates(row)
+        if dates is None or dates[0] != actual_trade_date:
             continue
         pre_close = _float_value(row.get("昨日收盘", row.get("昨收")))
         close = _float_value(row.get("最新价", row.get("收盘")))
@@ -510,7 +556,7 @@ def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
         items.append(
             StockQuoteItem(
                 code=code,
-                trade_time=row_trade_date,
+                trade_time=actual_trade_date.isoformat(),
                 freq="1d",
                 open=_float_value(row.get("今开", row.get("开盘"))),
                 high=_float_value(row.get("最高")),

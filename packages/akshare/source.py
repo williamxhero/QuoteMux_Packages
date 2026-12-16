@@ -27,6 +27,7 @@ import hashlib
 from io import StringIO
 import json
 from math import isfinite
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import re
@@ -51,7 +52,7 @@ from quotemux.runtime_core.quality import build_akshare_index_symbol, calibrate_
 from quotemux.infra.provider_runtime.core import call_provider_api
 from platform_models import AdjFactorItem, AuctionItem, BlockTradeItem, BoardCatalogItem, BoardCategoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, ConnectCapitalFlowItem, DisclosureDateItem, DividendItem, DragonTigerInstitutionItem, DragonTigerItem, ExpressItem, ForecastItem, HKConnectHoldingItem, HotMoneyDetailItem, IndexMemberItem, IndexQuoteItem, LimitOrderAmountItem, MainBusinessItem, MarketCapitalFlowItem, NewsEventItem, PledgeDetailItem, PledgeStatItem, RankingResearchReportItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockFinanceIndicatorItem, StockFinancialStatementItem, StockMoneyFlowItem, StockProfileItem, StockQuoteItem, SurveyItem, TradingCalendarItem, UnlockScheduleItem
 from .._stock_rows import AUCTION_CODE_FIELDS, STOCK_CODE_FIELDS, requested_stock_code, requested_stock_codes, scoped_constituent_code, scoped_stock_row_code
-from .._stock_scope import member_index_code
+from .._stock_scope import a_stock_market_for_code, member_index_code
 
 
 DEFAULT_LOOKBACK_DAYS = 30
@@ -2455,19 +2456,22 @@ def get_surveys(code: str, survey_date: str, start_date: str, end_date: str) -> 
     return sorted(items, key=lambda item: (item.code, item.survey_date, item.org_name, item.announcement_date))
 
 
-def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
-    actual_trade_date = format_date_value(trade_date)
-    if actual_trade_date == "":
-        return []
-    if actual_trade_date != datetime.now().strftime("%Y-%m-%d"):
-        return []
-    result = _call_ak("stock_zh_a_spot_em", ak.stock_zh_a_spot_em)
-    if result is None or result.empty:
+def _stock_daily_snapshot_for_market(
+    frame: pd.DataFrame, trade_date: str, market: str, market_type: str, market_number: str,
+) -> list[StockQuoteItem]:
+    if frame is None or frame.empty:
         return []
     items: list[StockQuoteItem] = []
-    for _, row in result.iterrows():
-        code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
-        if code == "":
+    for _, row in frame.iterrows():
+        code = scoped_constituent_code(row, STOCK_CODE_FIELDS)
+        if a_stock_market_for_code(code) != market:
+            continue
+        if (
+            _text_value(row.get("市场类型")).strip() not in {"", market_type}
+            or _text_value(row.get("市场编号")).strip().removesuffix(".0") not in {"", market_number}
+            or _text_value(row.get("行情ID")).strip() not in {"", f"{market_number}.{code}"}
+            or format_date_value(row.get("最新交易日")) not in {"", trade_date}
+        ):
             continue
         pre_close = _float_value(row.get("昨收", row.get("昨日收盘")))
         close = _float_value(row.get("最新价", row.get("收盘")))
@@ -2480,7 +2484,7 @@ def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
         items.append(
             StockQuoteItem(
                 code=code,
-                trade_time=actual_trade_date,
+                trade_time=trade_date,
                 freq="1d",
                 open=_float_value(row.get("今开", row.get("开盘"))),
                 high=_float_value(row.get("最高")),
@@ -2494,7 +2498,23 @@ def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
                 adjust="none",
             )
         )
-    return sorted(items, key=lambda item: item.code)
+    return items
+
+
+def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
+    actual_trade_date = format_date_value(trade_date)
+    if actual_trade_date != datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat():
+        return []
+    _require_available()
+    shanghai = _stock_daily_snapshot_for_market(
+        _call_ak("stock_sh_a_spot_em", ak.stock_sh_a_spot_em), actual_trade_date, "SHSE", "沪A", "1",
+    )
+    shenzhen = _stock_daily_snapshot_for_market(
+        _call_ak("stock_sz_a_spot_em", ak.stock_sz_a_spot_em), actual_trade_date, "SZSE", "深A", "0",
+    )
+    if not shanghai or not shenzhen:
+        return []
+    return sorted([*shanghai, *shenzhen], key=lambda item: item.code)
 
 
 def _limit_order_amount_items_from_frame(frame: pd.DataFrame, trade_date: str, limit_side: str, amount_column: str) -> list[LimitOrderAmountItem]:
