@@ -53,11 +53,17 @@ def _known_outside_stock_sql(alias: str) -> str:
     """
 
 
-def _report_schema() -> tuple[bool, bool]:
+def _report_schema() -> tuple[bool, bool, bool]:
     from quotemux.infra.db.client import query_dataframe
 
     # Probe only the schema. Read both optional histories together with the facts.
     schema = query_dataframe("""
+        with recovery as (
+            select relation.oid, relation.relkind, namespace.oid as schema_oid
+            from pg_catalog.pg_class relation
+            join pg_catalog.pg_namespace namespace on namespace.oid = relation.relnamespace
+            where namespace.nspname = 'audit' and relation.relname = 'stock_daily_recovery_scope'
+        )
         select (
             select count(*) = 5 from pg_catalog.pg_attribute
             where attrelid = pg_catalog.to_regclass('ref.stock') and not attisdropped
@@ -70,11 +76,33 @@ def _report_schema() -> tuple[bool, bool]:
                     and atttypid in ('text'::regtype, 'varchar'::regtype, 'bpchar'::regtype))
                    or (attname in ('suspend_start_date', 'suspend_end_date', 'resume_date')
                        and atttypid = 'date'::regtype))
-        ) as halts
+        ) as halts, exists (select from recovery) as actions_present, exists (
+            select from recovery
+            where relkind in ('r', 'p')
+              and pg_catalog.has_schema_privilege(schema_oid, 'USAGE')
+              and pg_catalog.has_table_privilege(oid, 'SELECT')
+              and not pg_catalog.row_security_active(oid)
+              and 6 = (
+                  select count(*) from pg_catalog.pg_attribute attribute
+                  where attribute.attrelid = recovery.oid and not attribute.attisdropped
+                    and ((attname = 'trade_date' and atttypid = 'date'::regtype)
+                         or (attname in ('baseline_active', 'baseline_halted', 'expected_priced',
+                                         'reviewed_changes', 'provisional_keys')
+                             and atttypid = 'jsonb'::regtype))
+              )
+        ) as actions, 3 = (
+            select count(*) from pg_catalog.pg_attribute
+            where attrelid = (select oid from recovery) and not attisdropped
+              and attname in ('reference_sha256', 'notice_receipt_sha256', 'fact_rehearsal_sha256')
+              and atttypid in ('text'::regtype, 'varchar'::regtype)
+        ) as action_pins
     """)
     if schema.empty:
         raise RuntimeError("local concept report schema query did not complete")
-    return bool(schema.iloc[0]["exits"]), bool(schema.iloc[0]["halts"])
+    state = schema.iloc[0]
+    if state["actions_present"] and not state["actions"]:
+        raise RuntimeError("local concept report cannot read audit.stock_daily_recovery_scope completely")
+    return bool(state["exits"]), bool(state["halts"]), bool(state["actions"] and state["action_pins"])
 
 
 def _stock_exits_sql(available: bool) -> str:
@@ -220,6 +248,114 @@ _TRADING_MEMBERS_SQL = """
 """
 
 
+_QUOTE_VISIBILITY_SQL = """
+    quote_visibility_issues as materialized (
+        select null::text as concept_id, 'incomplete evidence visibility for ' || relation as status,
+               null::text as evidence_date
+        from (values ('ref.concept'), ('ref.concept_stock_membership'), ('ref.trade_calendar'),
+                     ('ref.stock'), ('fact.stock_daily_1d'), ('fact.stock_suspension_history'),
+                     ('audit.stock_daily_recovery_scope')) evidence(relation)
+        where pg_catalog.row_security_active(pg_catalog.to_regclass(relation))
+    )
+"""
+
+
+def _reviewed_quote_exits_sql(*, catalog_available: bool, actions_available: bool) -> str:
+    if not (catalog_available and actions_available):
+        return """
+            quote_delisting_visibility_issues as (
+                select null::text as concept_id, null::text as status, null::text as evidence_date where false
+            ),
+            reviewed_quote_exits as (
+                select null::date as trade_date, null::text as market, null::text as code where false
+            )
+        """
+
+    from .dated_stock_identity import reviewed_actions_ctes
+
+    date_scope = """
+        scope.trade_date between (select start_date from arguments) and (select end_date from arguments)
+        and scope.reference_sha256 ~ '^[0-9a-f]{64}$'
+        and scope.notice_receipt_sha256 ~ '^[0-9a-f]{64}$'
+        and scope.fact_rehearsal_sha256 ~ '^[0-9a-f]{64}$'
+        and not exists (
+            select from jsonb_array_elements(
+                case when jsonb_typeof(scope.reviewed_changes) = 'array' then scope.reviewed_changes
+                     else '[]'::jsonb end
+            ) notice(item)
+            where jsonb_typeof(notice.item->'notice_sha256') is distinct from 'string'
+               or (notice.item->>'notice_sha256' ~ '^[0-9a-f]{64}$') is not true
+        )
+    """
+    return f"""
+        {reviewed_actions_ctes(True, date_scope)},
+        reviewed_delistings as materialized (
+            select review.trade_date, review.market, review.code,
+                   case when event.valid_transition then (event.identity->>'effective_date')::date end
+                       as effective_date
+            from reviewed_actions review
+            join checked_actions event
+              on (event.trade_date, event.market, event.code, event.action) =
+                 (review.trade_date, review.market, review.code, review.action)
+            where review.action = 'delisted'
+        ),
+        quote_delisting_visibility_issues as materialized (
+            select null::text as concept_id, 'unverified delisting evidence relation ' || relation as status,
+                   null::text as evidence_date
+            from (values ('ref.stock'), ('fact.stock_daily_1d'), ('ref.trade_calendar'),
+                         ('audit.stock_daily_recovery_scope')) evidence(relation)
+            where exists (select from reviewed_delistings)
+              and not exists (
+                  select from pg_catalog.pg_class tab
+                  where tab.oid = pg_catalog.to_regclass(relation)
+                    and case tab.relkind
+                        when 'r' then not exists (
+                            select from pg_catalog.pg_inherits
+                            where inhparent = tab.oid or (inhrelid = tab.oid and not tab.relispartition)
+                        )
+                        when 'p' then not exists (
+                            select from pg_catalog.pg_partition_tree(tab.oid) partition
+                            join pg_catalog.pg_class child on child.oid = partition.relid
+                            where child.relkind not in ('r', 'p')
+                        )
+                        else false
+                    end
+              )
+        ),
+        reviewed_quote_exits as materialized (
+            select review.trade_date, review.market, review.code
+            from reviewed_delistings review
+            join ref.stock stock on stock.code = review.code
+            where review.effective_date is not null
+              and not exists (select from quote_visibility_issues)
+              and not exists (select from quote_delisting_visibility_issues)
+              and 1 = (
+                  select count(*) from audit.stock_daily_recovery_scope scope
+                  where scope.trade_date = review.trade_date
+              )
+              and not exists (
+                  select from fact.stock_daily_1d bar
+                  where (bar.market, bar.code, bar.trade_date) =
+                        (review.market, review.code, review.trade_date)
+              )
+            group by review.trade_date, review.market, review.code, review.effective_date
+            having count(*) filter (where stock.market = review.market) = 1
+               and (bool_and(
+                   stock.identity_status = 'authoritative'
+                   and isfinite(stock.listed_date) and stock.listed_date < review.effective_date
+                   and (stock.delisted_date is null or stock.delisted_date = review.effective_date)
+               ) filter (where stock.market = review.market)) is true
+               and not bool_or(
+                   stock.market is distinct from review.market
+                   and (stock.listed_date is null or not isfinite(stock.listed_date)
+                        or stock.listed_date <= review.trade_date)
+                   and (stock.delisted_date is null or not isfinite(stock.delisted_date)
+                        or stock.delisted_date >= review.trade_date)
+               )
+        )
+    """
+
+
 # A stock volume is a count of individual shares. Use the exclusive bigint
 # bound so float8 values rounded up to 2**63 cannot pass. NULL must also
 # fail inside the legacy aggregate's bool_and.
@@ -240,6 +376,11 @@ _QUOTE_INPUTS_SQL = f"""
            case when abs(d.pct_chg) < 'Infinity'::float8 then d.pct_chg end as pct_chg
     {_TRADING_MEMBERS_SQL.format(members='member_days')}
       and d.is_st is distinct from true
+      and not exists (
+          select from reviewed_quote_exits exit
+          where m.is_open is true
+            and (exit.market, exit.code, exit.trade_date) = (m.market, m.code, m.trade_date)
+      )
 """
 
 def _money_flow_inputs_sql(
@@ -352,8 +493,15 @@ def _read_report_frame(
         )
         identity_issues = "union all select concept_id, status, evidence_date from money_identity_issues"
     else:
-        exits_available, halts_available = _report_schema()
-        inputs_sql = f"inputs as ({_QUOTE_INPUTS_SQL})"
+        exits_available, halts_available, actions_available = _report_schema()
+        reviewed_exits = _reviewed_quote_exits_sql(
+            catalog_available=exits_available, actions_available=actions_available,
+        )
+        inputs_sql = f"{_QUOTE_VISIBILITY_SQL}, {reviewed_exits}, inputs as ({_QUOTE_INPUTS_SQL})"
+        identity_issues = """
+            union all select concept_id, status, evidence_date from quote_visibility_issues
+            union all select concept_id, status, evidence_date from quote_delisting_visibility_issues
+        """
     totals_sql = _MONEY_FLOW_TOTALS_SQL if money_flow else _quote_totals_sql(repair=quote_repair)
     exclusion_rows = """
         union all
