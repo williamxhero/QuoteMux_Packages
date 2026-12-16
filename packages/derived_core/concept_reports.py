@@ -14,7 +14,7 @@ from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE
 from .._stock_scope import a_stock_condition_sql
 
 
-CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION = 1
+CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION = 2
 
 
 class ConceptDailyCoverage(TypedDict):
@@ -141,7 +141,8 @@ _CONCEPT_MEMBER_DAYS_SQL = f"""
         select membership.*,
                case
                    when valid_from is null or valid_to < valid_from then 'unknown'
-                   when {_known_outside_stock_sql('membership')} then 'outside'
+                   when (membership.market, membership.code) = ('SZSE', '000000')
+                        or {_known_outside_stock_sql('membership')} then 'outside'
                    when not outside_catalog and {a_stock_condition_sql('membership')} then 'in_scope'
                    else 'unknown'
                end as member_scope
@@ -155,12 +156,20 @@ _CONCEPT_MEMBER_DAYS_SQL = f"""
         from scoped_membership
         group by concept_id
     ),
+    calendar_days as materialized (
+        select calendar.exchange, calendar.trade_date,
+               case when count(*) = 1 then bool_and(calendar.is_open) end as is_open
+        from ref.trade_calendar calendar
+        cross join arguments a
+        where calendar.exchange in ('SHSE', 'SZSE') and calendar.trade_date between a.start_date and a.end_date
+        group by calendar.exchange, calendar.trade_date
+    ),
     possible_trade_days as (
         select days.day::date as trade_date
         from arguments a
         cross join lateral generate_series(a.start_date::timestamp, a.end_date::timestamp, interval '1 day') days(day)
-        left join ref.trade_calendar sh on sh.exchange = 'SHSE' and sh.trade_date = days.day::date
-        left join ref.trade_calendar sz on sz.exchange = 'SZSE' and sz.trade_date = days.day::date
+        left join calendar_days sh on sh.exchange = 'SHSE' and sh.trade_date = days.day::date
+        left join calendar_days sz on sz.exchange = 'SZSE' and sz.trade_date = days.day::date
         where sh.is_open is distinct from false or sz.is_open is distinct from false
     ),
     evidence_issues as (
@@ -193,7 +202,7 @@ _CONCEPT_MEMBER_DAYS_SQL = f"""
             least(a.end_date, membership.valid_to, stock_exits.delisted_date)::timestamp,
             interval '1 day'
         ) as days(day)
-        left join ref.trade_calendar calendar
+        left join calendar_days calendar
           on calendar.exchange = membership.market and calendar.trade_date = days.day::date
         where membership.member_scope = 'in_scope'
           and calendar.is_open is distinct from false
@@ -201,7 +210,7 @@ _CONCEPT_MEMBER_DAYS_SQL = f"""
 """
 
 _TRADING_MEMBERS_SQL = """
-    from member_days m
+    from {members} m
     left join fact.stock_daily_1d d
       on m.is_open is true and (d.market, d.code, d.trade_date) = (m.market, m.code, m.trade_date)
     left join confirmed_halts h
@@ -229,18 +238,43 @@ _QUOTE_INPUTS_SQL = f"""
                 when d.volume >= 0 and d.volume < 'Infinity'::float8 then d.volume
            end as volume,
            case when abs(d.pct_chg) < 'Infinity'::float8 then d.pct_chg end as pct_chg
-    {_TRADING_MEMBERS_SQL}
+    {_TRADING_MEMBERS_SQL.format(members='member_days')}
       and d.is_st is distinct from true
 """
 
-def _money_flow_inputs_sql(start_date: str, end_date: str) -> str:
+def _money_flow_inputs_sql(
+    start_date: str, end_date: str, *, catalog_available: bool, actions_available: bool,
+) -> str:
+    from .dated_stock_identity import dated_identity_join_sql, reviewed_actions_ctes
     from .source import _FORMAL_FINANCE_DAY, _formal_finance_readable_sql
 
     readable = _formal_finance_readable_sql(start_date, end_date)
     return f"""
+        {reviewed_actions_ctes(actions_available, 'scope.trade_date between (select start_date from arguments) and (select end_date from arguments)')},
+        money_dated_members as materialized (
+            select member.trade_date, member.concept_id, member.name, member.market, member.code,
+                   case when shse.is_open is true then member.is_open end as is_open, identity.state
+            from member_days member
+            left join calendar_days shse on shse.exchange = 'SHSE' and shse.trade_date = member.trade_date
+            {dated_identity_join_sql('member', catalog_available)}
+            where shse.is_open is distinct from false
+        ),
+        active_money_members as (
+            select * from money_dated_members where state = 'active'
+        ),
+        money_identity_issues as (
+            select concept_id, 'unresolved stock identity' as status, min(trade_date)::text as evidence_date
+            from money_dated_members where state = 'unknown'
+            group by concept_id
+        ),
         money_member_days as (
-            select m.*
-            {_TRADING_MEMBERS_SQL}
+            select m.*, d.is_suspended is true as suspension_unresolved
+            from active_money_members m
+            left join fact.stock_daily_1d d
+              on m.is_open is true and (d.market, d.code, d.trade_date) = (m.market, m.code, m.trade_date)
+            left join confirmed_halts h
+              on m.is_open is true and (h.market, h.code, h.trade_date) = (m.market, m.code, m.trade_date)
+            where h.code is null
         ),
         finance_review as materialized (
             select coalesce({readable}, false) as readable
@@ -258,6 +292,7 @@ def _money_flow_inputs_sql(start_date: str, end_date: str) -> str:
             left join finance_review on m.trade_date = date '{_FORMAL_FINANCE_DAY}'
             left join fact.stock_money_flow_daily f
               on m.is_open is true and (f.market, f.code, f.trade_date) = (m.market, m.code, m.trade_date)
+             and not m.suspension_unresolved
              and (m.trade_date <> date '{_FORMAL_FINANCE_DAY}' or finance_review.readable is true)
         )
     """
@@ -306,7 +341,19 @@ def _read_report_frame(
 ) -> pd.DataFrame:
     from quotemux.infra.db.client import query_dataframe
 
-    inputs_sql = _money_flow_inputs_sql(params[1], params[2]) if money_flow else f"inputs as ({_QUOTE_INPUTS_SQL})"
+    identity_issues = ""
+    if money_flow:
+        from .dated_stock_identity import dated_stock_schema
+
+        catalog_available, actions_available, halts_available = dated_stock_schema()
+        exits_available = False
+        inputs_sql = _money_flow_inputs_sql(
+            params[1], params[2], catalog_available=catalog_available, actions_available=actions_available,
+        )
+        identity_issues = "union all select concept_id, status, evidence_date from money_identity_issues"
+    else:
+        exits_available, halts_available = _report_schema()
+        inputs_sql = f"inputs as ({_QUOTE_INPUTS_SQL})"
     totals_sql = _MONEY_FLOW_TOTALS_SQL if money_flow else _quote_totals_sql(repair=quote_repair)
     exclusion_rows = """
         union all
@@ -324,7 +371,6 @@ def _read_report_frame(
         f"case when bool_or(is_open is true and {field} is null) then '{field}' end"
         for field in fields
     )
-    exits_available, halts_available = _report_schema()
     frame = query_dataframe(
         f"""
         with stock_exits as ({_stock_exits_sql(exits_available)}),
@@ -349,7 +395,10 @@ def _read_report_frame(
         where not exists (select 1 from summaries)
         union all
         select null, concept_id, null, 0, 0, array[]::text[], null, null, null, null, null, null, status, evidence_date
-        from evidence_issues
+        from (
+            select concept_id, status, evidence_date from evidence_issues
+            {identity_issues}
+        ) report_issues
         {exclusion_rows}
         order by trade_date, concept_id
         """,
