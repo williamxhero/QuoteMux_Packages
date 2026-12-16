@@ -50,7 +50,8 @@ from quotemux.infra.common import add_quote_metrics, aggregate_ohlc, build_time_
 from quotemux.runtime_core.quality import build_akshare_index_symbol, calibrate_quote_units
 from quotemux.infra.provider_runtime.core import call_provider_api
 from platform_models import AdjFactorItem, AuctionItem, BlockTradeItem, BoardCatalogItem, BoardCategoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, ConnectCapitalFlowItem, DisclosureDateItem, DividendItem, DragonTigerInstitutionItem, DragonTigerItem, ExpressItem, ForecastItem, HKConnectHoldingItem, HotMoneyDetailItem, IndexMemberItem, IndexQuoteItem, LimitOrderAmountItem, MainBusinessItem, MarketCapitalFlowItem, NewsEventItem, PledgeDetailItem, PledgeStatItem, RankingResearchReportItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockFinanceIndicatorItem, StockFinancialStatementItem, StockMoneyFlowItem, StockProfileItem, StockQuoteItem, SurveyItem, TradingCalendarItem, UnlockScheduleItem
-from .._stock_rows import AUCTION_CODE_FIELDS, STOCK_CODE_FIELDS, requested_stock_code, requested_stock_codes, scoped_stock_row_code
+from .._stock_rows import AUCTION_CODE_FIELDS, STOCK_CODE_FIELDS, requested_stock_code, requested_stock_codes, scoped_constituent_code, scoped_stock_row_code
+from .._stock_scope import member_index_code
 
 
 DEFAULT_LOOKBACK_DAYS = 30
@@ -650,24 +651,35 @@ def get_index_quotes(index_codes: list[str], freq: str, trade_date: str, start_d
 
 def get_index_members(index_code: str, trade_date: str) -> list[IndexMemberItem]:
     del trade_date
-    result = _call_ak("index_stock_cons", ak.index_stock_cons, symbol=normalize_index_code(index_code))
-    if result is None or result.empty:
+    normalized = member_index_code(index_code)
+    if not normalized:
         return []
-    work = result.copy()
-    work["code"] = work["品种代码"].astype(str).str.zfill(6)
-    work["name"] = work["品种名称"].fillna("").astype(str)
-    items: list[IndexMemberItem] = []
-    for _, row in work.iterrows():
-        items.append(
-            IndexMemberItem(
-                index_code=normalize_index_code(index_code),
-                code=str(row["code"]),
-                name=str(row["name"]),
-                weight=None,
-                trade_date="",
-            )
-        )
-    return items
+    # The older Sina SDK method pads codes before returning them and loses the original identity.
+    for api_name, fields, name_field in (
+        ("index_stock_cons_sina", ("code", "symbol"), "name"),
+        ("index_stock_cons_csindex", ("成分券代码",), "成分券名称"),
+    ):
+        fetch = getattr(ak, api_name, None)
+        if fetch is None:
+            continue
+        try:
+            frame = _call_ak(api_name, fetch, symbol=normalized)
+        except Exception:
+            continue
+        if frame is None or frame.empty:
+            continue
+        items = []
+        for _, row in frame.iterrows():
+            if api_name == "index_stock_cons_csindex" and (
+                not _text_value(row.get("交易所")).strip() or member_index_code(row.get("指数代码")) != normalized
+            ):
+                continue
+            code = scoped_constituent_code(row, fields)
+            if code:
+                items.append(IndexMemberItem(index_code=normalized, code=code, name=_text_value(row.get(name_field))))
+        if items:
+            return items
+    return []
 
 
 def _complete_historical_calendar(
@@ -916,14 +928,14 @@ def _ths_headers(referer: str) -> dict[str, str]:
 
 def _read_ths_member_frame(html: str) -> pd.DataFrame:
     try:
-        frames = pd.read_html(StringIO(html))
+        frames = pd.read_html(StringIO(html), converters={"代码": str, "浠ｇ爜": str})
     except ValueError:
         return pd.DataFrame()
     for frame in frames:
         code_column = _first_existing_column(frame, ("代码", "浠ｇ爜"))
         name_column = _first_existing_column(frame, ("名称", "鍚嶇О"))
         if code_column != "" and name_column != "":
-            return frame[[code_column, name_column]]
+            return frame
     return pd.DataFrame()
 
 
@@ -1017,10 +1029,9 @@ def get_board_members(board_code: str, trade_date: str) -> list[BoardMemberItem]
         return []
     items: list[BoardMemberItem] = []
     for _, row in result.iterrows():
-        code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+        code = scoped_constituent_code(row, STOCK_CODE_FIELDS)
         if code == "":
             continue
-        code = code.zfill(6)
         items.append(
             BoardMemberItem(
                 board_code=normalized,

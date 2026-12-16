@@ -9,7 +9,9 @@ from typing import TypedDict
 import pandas as pd
 from platform_models import BoardMoneyFlowItem, BoardQuoteItem
 
-from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE, stock_market_condition
+from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE
+
+from .._stock_scope import a_stock_condition_sql
 
 
 CONCEPT_MONEY_FLOW_FINANCE_REVIEW_REVISION = 1
@@ -37,6 +39,18 @@ class ConceptDailyRepairReport(ConceptDailyReport):
 
 
 _BEIJING_MARKET_TAGS_SQL = "'BJ', 'BSE', 'BJSE', 'XBEI', 'XBSE', 'BEIJING', '北交所', '北京证券交易所'"
+_HONG_KONG_MARKET_TAGS_SQL = "'HK', 'HKEX', 'HKSE', 'SEHK', 'XHKG', '港交所', '香港交易所'"
+
+
+def _known_outside_stock_sql(alias: str) -> str:
+    market = f"upper(btrim({alias}.market))"
+    code = f"{alias}.code"
+    return f"""
+        ({market} in ('SH', 'SHSE', 'SSE', 'XSHG') and {code} ~ '^(689|900)[0-9]{{3}}$')
+        or ({market} in ('SZ', 'SZSE', 'XSHE') and {code} ~ '^(200|201)[0-9]{{3}}$')
+        or ({market} in ({_BEIJING_MARKET_TAGS_SQL}) and {code} ~ '^(43|83|87|88|92)[0-9]{{4}}$')
+        or ({market} in ({_HONG_KONG_MARKET_TAGS_SQL}) and {code} ~ '^[0-9]{{4,5}}$')
+    """
 
 
 def _report_schema() -> tuple[bool, bool]:
@@ -112,20 +126,66 @@ _CONCEPT_MEMBER_DAYS_SQL = f"""
     ),
     selected_membership as (
         select m.concept_id, c.name, m.stock_market as market, m.stock_code as code,
-               m.valid_from, m.valid_to
+               m.valid_from, m.valid_to,
+               upper(btrim(coalesce(c.market, ''))) in
+                   ({_BEIJING_MARKET_TAGS_SQL}, {_HONG_KONG_MARKET_TAGS_SQL}) as outside_catalog
         from ref.concept_stock_membership m
         join ref.concept c using (concept_id)
         cross join arguments a
         where m.concept_id ~ '^C[0-9]+$'
-          and upper(btrim(coalesce(c.market, ''))) not in ({_BEIJING_MARKET_TAGS_SQL})
           and (cardinality(a.concept_ids) = 0 or m.concept_id = any(a.concept_ids))
-          and m.valid_from <= a.end_date
+          and (m.valid_from is null or m.valid_from <= a.end_date)
           and (m.valid_to is null or m.valid_to >= a.start_date)
+    ),
+    scoped_membership as (
+        select membership.*,
+               case
+                   when valid_from is null or valid_to < valid_from then 'unknown'
+                   when {_known_outside_stock_sql('membership')} then 'outside'
+                   when not outside_catalog and {a_stock_condition_sql('membership')} then 'in_scope'
+                   else 'unknown'
+               end as member_scope
+        from selected_membership membership
+    ),
+    membership_evidence as (
+        select concept_id, bool_and(member_scope = 'outside') as wholly_outside,
+               bool_or(member_scope = 'unknown') as unknown,
+               range_agg(daterange(valid_from, valid_to, '[]'))
+                   filter (where member_scope <> 'unknown') as covered_dates
+        from scoped_membership
+        group by concept_id
+    ),
+    possible_trade_days as (
+        select days.day::date as trade_date
+        from arguments a
+        cross join lateral generate_series(a.start_date::timestamp, a.end_date::timestamp, interval '1 day') days(day)
+        left join ref.trade_calendar sh on sh.exchange = 'SHSE' and sh.trade_date = days.day::date
+        left join ref.trade_calendar sz on sz.exchange = 'SZSE' and sz.trade_date = days.day::date
+        where sh.is_open is distinct from false or sz.is_open is distinct from false
+    ),
+    evidence_issues as (
+        select concept_id, 'unknown member identity' as status, null::text as evidence_date
+        from membership_evidence
+        where unknown and exists (select from possible_trade_days)
+        union all
+        select ids.concept_id, 'no dated members', min(d.trade_date)::text
+        from arguments a
+        cross join lateral unnest(a.concept_ids) ids(concept_id)
+        left join membership_evidence evidence using (concept_id)
+        join possible_trade_days d on (evidence.covered_dates @> d.trade_date) is not true
+        group by ids.concept_id
+        union all
+        select null, 'no dated members', min(d.trade_date)::text
+        from arguments a
+        cross join possible_trade_days d
+        where cardinality(a.concept_ids) = 0
+          and not exists (select from membership_evidence e where e.covered_dates @> d.trade_date)
+        having count(*) > 0
     ),
     member_days as (
         select distinct days.day::date as trade_date, membership.concept_id, membership.name,
                         membership.market, membership.code, calendar.is_open
-        from selected_membership membership
+        from scoped_membership membership
         left join stock_exits on (stock_exits.market, stock_exits.code) = (membership.market, membership.code)
         cross join arguments a
         cross join lateral generate_series(
@@ -135,28 +195,10 @@ _CONCEPT_MEMBER_DAYS_SQL = f"""
         ) as days(day)
         left join ref.trade_calendar calendar
           on calendar.exchange = membership.market and calendar.trade_date = days.day::date
-        where membership.code ~ '^[0-9]{{6}}$'
-          and {stock_market_condition('membership')}
+        where membership.member_scope = 'in_scope'
           and calendar.is_open is distinct from false
     )
 """
-
-_EXCLUDED_REPAIR_CONCEPTS_SQL = f"""
-    excluded_concepts as (
-        select catalog.concept_id
-        from arguments a
-        join ref.concept catalog on catalog.concept_id = any(a.concept_ids)
-        where upper(btrim(coalesce(catalog.market, ''))) in ({_BEIJING_MARKET_TAGS_SQL})
-        or coalesce((
-            select bool_and(upper(btrim(coalesce(membership.stock_market, ''))) in ({_BEIJING_MARKET_TAGS_SQL}))
-            from ref.concept_stock_membership membership
-            where membership.concept_id = catalog.concept_id
-              and membership.valid_from <= a.end_date
-              and (membership.valid_to is null or membership.valid_to >= a.start_date)
-        ), false)
-    )
-"""
-
 
 _TRADING_MEMBERS_SQL = """
     from member_days m
@@ -266,11 +308,12 @@ def _read_report_frame(
 
     inputs_sql = _money_flow_inputs_sql(params[1], params[2]) if money_flow else f"inputs as ({_QUOTE_INPUTS_SQL})"
     totals_sql = _MONEY_FLOW_TOTALS_SQL if money_flow else _quote_totals_sql(repair=quote_repair)
-    exclusions_cte = f"{_EXCLUDED_REPAIR_CONCEPTS_SQL}," if quote_repair else ""
     exclusion_rows = """
         union all
-        select null, concept_id, null, 0, 0, array[]::text[], null, null, null, null, null, null
-        from excluded_concepts
+        select null, concept_id, null, 0, 0, array[]::text[], null, null, null, null, null, null, 'outside', null
+        from membership_evidence
+        cross join arguments a
+        where wholly_outside and concept_id = any(a.concept_ids)
     """ if quote_repair else ""
     fields = (
         ("inflow", "net_inflow", "outflow")
@@ -287,7 +330,6 @@ def _read_report_frame(
         with stock_exits as ({_stock_exits_sql(exits_available)}),
         {_CONCEPT_MEMBER_DAYS_SQL},
         confirmed_halts as materialized ({_confirmed_halts_sql(halts_available)}),
-        {exclusions_cte}
         {inputs_sql},
         summaries as (
             select trade_date::text as trade_date, concept_id, name,
@@ -301,10 +343,13 @@ def _read_report_frame(
             from inputs
             group by trade_date, concept_id, name
         )
-        select * from summaries
+        select *, null::text as status, null::text as evidence_date from summaries
         union all
-        select null, null, null, 0, 0, array[]::text[], null, null, null, null, null, null
+        select null, null, null, 0, 0, array[]::text[], null, null, null, null, null, null, null, null
         where not exists (select 1 from summaries)
+        union all
+        select null, concept_id, null, 0, 0, array[]::text[], null, null, null, null, null, null, status, evidence_date
+        from evidence_issues
         {exclusion_rows}
         order by trade_date, concept_id
         """,
@@ -335,8 +380,12 @@ def _concept_report(
     }
     for row in frame.itertuples(index=False):
         if row.trade_date is None:
-            if excluded_concept_ids is not None and isinstance(row.concept_id, str):
+            if row.status == "outside" and excluded_concept_ids is not None:
                 excluded_concept_ids.append(row.concept_id)
+            elif row.status is not None:
+                subject = row.concept_id or "all concepts"
+                day = f" on {row.evidence_date}" if row.evidence_date is not None else ""
+                raise RuntimeError(f"concept report has {row.status}: {subject}{day}")
             continue
         key = (row.trade_date, row.concept_id)
         expected = int(row.expected_members)

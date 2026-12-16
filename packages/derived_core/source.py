@@ -6,7 +6,9 @@ import pandas as pd
 
 from platform_models import BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, HLSignalItem, NineTurnItem, ShareholderChangeItem, ShareholderCountItem, StockQuoteItem, StockStrategyFactorItem, TechnicalFactorItem, TradingCalendarItem
 from quotemux.index_scope import is_bse_market
-from quotemux.stock_scope import scoped_stock_code, stock_market_condition
+from quotemux.stock_scope import scoped_stock_code
+
+from .._stock_scope import a_stock_condition_sql, a_stock_market_for_code
 
 
 def _stock_identity(code: object, *markets: object) -> str:
@@ -15,7 +17,7 @@ def _stock_identity(code: object, *markets: object) -> str:
         normalized = scoped_stock_code(code)
         for market in markets:
             scoped_stock_code(normalized, market)
-        return normalized
+        return normalized if a_stock_market_for_code(normalized) else ""
     except ValueError:
         return ""
 
@@ -66,19 +68,11 @@ def derive_current_stock_bar_30m(code: str, expected_interval_starts: list[str],
     }
 
 
-_MEMBERSHIP_SCOPE_SQL = """
-    membership.stock_code ~ '^[0-9]{6}$'
-    and (
-        (membership.stock_market = 'SHSE'
-            and (left(membership.stock_code, 1) in ('5', '6') or left(membership.stock_code, 3) = '900'))
-        or (membership.stock_market = 'SZSE'
-            and left(membership.stock_code, 1) not in ('4', '5', '6', '8', '9'))
-    )
-"""
+_MEMBERSHIP_SCOPE_SQL = a_stock_condition_sql("membership", market_column="stock_market", code_column="stock_code")
 
 
 def _stock_row_scope_sql(alias: str) -> str:
-    return f"{alias}.code ~ '^[0-9]{{6}}$' and {stock_market_condition(alias)}"
+    return a_stock_condition_sql(alias)
 
 
 BOARD_STOCK_INDUSTRY_MAP = {

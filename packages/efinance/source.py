@@ -12,7 +12,8 @@ from quotemux.infra.common import build_time_bounds, format_date_value, format_d
 from quotemux.runtime_core.quality import calibrate_quote_units
 from quotemux.infra.provider_runtime.core import call_provider_api
 from platform_models import BoardQuoteItem, DragonTigerItem, ExpressItem, ShareholderCountItem, StockFinanceIndicatorItem, IndexMemberItem, IndexQuoteItem, StockQuoteItem
-from .._stock_rows import requested_stock_code, scoped_stock_row_code
+from .._stock_rows import requested_stock_code, scoped_constituent_code, scoped_stock_row_code
+from .._stock_scope import member_index_code
 
 import sys
 _saved_paths = [path for path in sys.path if "quotemux_packages" in path or ("packages" in path and "site-packages" not in path and "dist-packages" not in path)]
@@ -457,12 +458,16 @@ def get_index_quotes(index_codes: list[str], freq: str, trade_date: str, start_d
 
 def get_index_members(index_code: str, trade_date: str) -> list[IndexMemberItem]:
     del trade_date
-    result = _call_ef("stock.get_members", ef.stock.get_members, normalize_index_code(index_code))
+    normalized = member_index_code(index_code)
+    if not normalized:
+        return []
+    result = _call_ef("stock.get_members", ef.stock.get_members, normalized)
     if result is None or result.empty:
         return []
     work = result.copy()
-    work["index_code"] = work["指数代码"].astype(str).str.zfill(6)
-    work["code"] = work["股票代码"].astype(str).str.zfill(6)
+    work["index_code"] = work["指数代码"].map(member_index_code)
+    work["code"] = work.apply(scoped_constituent_code, axis=1, args=(("股票代码", "code", "ts_code"),))
+    work = work[(work["index_code"] == normalized) & (work["code"] != "")].copy()
     work["name"] = work["股票名称"].fillna("").astype(str)
     work["weight"] = pd.to_numeric(work["股票权重"], errors="coerce")
     items: list[IndexMemberItem] = []

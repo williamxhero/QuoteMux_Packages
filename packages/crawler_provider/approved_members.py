@@ -12,6 +12,8 @@ import stat
 
 from platform_models import BoardMemberItem
 
+from .._stock_scope import a_stock_market_for_code
+
 
 CONCEPT_PROVIDER_BY_BOARD_TYPE = {"ths": "ths", "em": "eastmoney"}
 _PARTITION_COLUMNS = ("provider", "trading_date", "concept_code", "stock_code")
@@ -19,8 +21,23 @@ _THS_CATALOG_COLUMNS = ("provider", "trading_date", "concept_code", "url_id", "c
 _THS_ID = re.compile(r"[0-9]{6}")
 _BOARD_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 _BARE_CODE = re.compile(r"[0-9]{1,6}")
-_VENUE = r"(?:SH|SHSE|SSE|XSHG|SZ|SZSE|XSHE|BJ|BJSE|BSE|XBEI|XBSE)"
-_QUALIFIED_CODE = re.compile(rf"(?:{_VENUE}\.[0-9]{{6}}|[0-9]{{6}}\.{_VENUE})", re.IGNORECASE | re.ASCII)
+_MEMBER_VENUE_FIELDS = ("stock_market", "exchange", "market")
+_VENUE_BY_TAG = {
+    tag: venue
+    for venue, tags in (
+        ("SHSE", ("SH", "SHSE", "SSE", "XSHG")),
+        ("SZSE", ("SZ", "SZSE", "XSHE")),
+        ("BJSE", ("BJ", "BJSE", "BSE", "XBEI", "XBSE", "BEIJING", "北交所", "北京证券交易所")),
+        ("HKEX", ("HK", "HKEX", "HKSE", "SEHK", "XHKG", "港交所", "香港交易所")),
+    )
+    for tag in tags
+}
+_EXCLUDED_STOCK_CODES = {
+    "SHSE": re.compile(r"(?:689|900)[0-9]{3}"),
+    "SZSE": re.compile(r"(?:200|201)[0-9]{3}"),
+    "BJSE": re.compile(r"(?:43|83|87|88|92)[0-9]{4}"),
+    "HKEX": re.compile(r"[0-9]{4,5}"),
+}
 
 
 def concept_member_partition_path(
@@ -67,25 +84,55 @@ def _read_partition_bytes(root: Path, path: Path) -> bytes:
         return stream.read()
 
 
-def _canonical_member_code(value: object) -> str:
-    if type(value) is int:
-        value = str(value)
-    if isinstance(value, str):
-        if _BARE_CODE.fullmatch(value):
-            return value.zfill(6)
-        if _QUALIFIED_CODE.fullmatch(value):
-            return value
-    raise ValueError("invalid stock code in approved concept member partition")
+def _member_stock_identity(value: object, *venue_values: object) -> tuple[str, str, bool]:
+    """Retain the observed representation and distinguish an exclusion from an error."""
+    text = str(value) if type(value) is int else value
+    if not isinstance(text, str):
+        raise ValueError("invalid stock code in concept member partition")
+    code, dot, tag = text.partition(".")
+    if dot and code.upper() in _VENUE_BY_TAG:
+        code, tag = tag, code
+    if not _BARE_CODE.fullmatch(code) or (dot and (len(code) < 4 or tag.upper() not in _VENUE_BY_TAG)):
+        raise ValueError(f"invalid stock code in concept member partition: {text}")
+    tags = [str(venue).strip().upper() for venue in venue_values if venue is not None and str(venue).strip()]
+    if dot:
+        tags.append(tag.upper())
+    venues = {_VENUE_BY_TAG.get(tag) for tag in tags}
+    if None in venues or len(venues) > 1:
+        raise ValueError(f"conflicting stock venues in concept member partition: {text}")
+    venue = next(iter(venues), "")
+    if dot and venue != "HKEX" and len(code) != 6:
+        raise ValueError(f"invalid qualified stock code in concept member partition: {text}")
+    if len(code) < 6 and venue not in ("SHSE", "SZSE", "HKEX"):
+        raise ValueError(f"stock code requires an explicit venue in concept member partition: {text}")
+    if venue == "HKEX":
+        # A bare numeric Hong Kong code needs its explicit venue after model conversion.
+        original_code = text if dot else f"{code.zfill(5)}.HK"
+        code = code.zfill(5)
+    else:
+        code = code.zfill(6)
+        original_code = text if dot else code
+
+    a_market = a_stock_market_for_code(code)
+    is_a_stock = a_market is not None and (not venue or venue == a_market)
+    if not is_a_stock and not any(
+        (venue == market or (not venue and market != "HKEX")) and pattern.fullmatch(code)
+        for market, pattern in _EXCLUDED_STOCK_CODES.items()
+    ):
+        raise ValueError(f"unknown or conflicting stock identity in concept member partition: {text}")
+    return original_code, code, is_a_stock
 
 
 def _read_pinned_rows(
     raw: bytes, expected_row_count: int, columns: tuple[str, ...] = _PARTITION_COLUMNS,
+    optional_columns: tuple[str, ...] = (),
 ) -> list[dict[str, object]]:
     from pyarrow import BufferReader, types
     from pyarrow.parquet import ParquetFile
 
     partition = ParquetFile(BufferReader(raw))
     schema = partition.schema_arrow
+    columns = (*columns, *(name for name in optional_columns if name in schema.names))
     if any(schema.names.count(name) != 1 for name in columns):
         raise ValueError("approved concept member partition is missing its required Parquet schema")
     if partition.metadata.num_rows != expected_row_count:
@@ -98,7 +145,7 @@ def _read_pinned_rows(
         valid = (
             is_text
             or (name == "trading_date" and types.is_date(kind))
-            or (name != "provider" and types.is_integer(kind))
+            or (name not in ("provider", *_MEMBER_VENUE_FIELDS) and types.is_integer(kind))
         )
         if not valid:
             raise ValueError(f"invalid approved concept member Parquet type: {name}")
@@ -142,7 +189,7 @@ def read_approved_concept_member_partition(
 
     items = []
     valid_row_days = (trade_date, trade_date.replace("-", ""))
-    for row in _read_pinned_rows(raw, expected_row_count):
+    for row in _read_pinned_rows(raw, expected_row_count, optional_columns=_MEMBER_VENUE_FIELDS):
         row_day = row["trading_date"]
         if type(row_day) is date:
             row_day = row_day.isoformat()
@@ -153,9 +200,8 @@ def read_approved_concept_member_partition(
             row_board = str(row_board)
         if row["provider"] != provider or row_day not in valid_row_days or row_board != board_code:
             raise ValueError("approved concept member partition row identity mismatch")
-        items.append(BoardMemberItem(
-            board_code=board_code, code=_canonical_member_code(row["stock_code"]), name="", join_date=trade_date,
-        ))
+        original_code, _, _ = _member_stock_identity(row["stock_code"], *(row.get(field) for field in _MEMBER_VENUE_FIELDS))
+        items.append(BoardMemberItem(board_code=board_code, code=original_code, name="", join_date=trade_date))
     return items
 
 
@@ -222,8 +268,8 @@ def read_approved_ths_member_pair(
     items = read_approved_concept_member_partition(
         root, "ths", board_code, trade_date, member_sha256, member_row_count,
     )
-    # The reader already validated and padded bare codes. A venue prefix/suffix cannot add a member.
-    codes = {item.code[:6] if item.code[:6].isdigit() else item.code[-6:] for item in items}
+    # The reader validated venue and code. A different spelling cannot add a member.
+    codes = {_member_stock_identity(item.code)[1] for item in items}
     if len(codes) != member_row_count:
         raise ValueError("duplicate stock code in THS member partition")
     return items
