@@ -92,6 +92,7 @@ BOARD_STOCK_INDUSTRY_MAP = {
 
 # The strict host checks this before invoking the installed strategy handler.
 STRATEGY_WINDOW_FINANCE_REVIEW_REVISION = 2
+STRATEGY_WINDOW_HALT_REVISION = 1
 _FORMAL_FINANCE_DAY = date(2026, 11, 19)
 _FORMAL_FINANCE_PROOF_AVAILABLE_SQL = """
     select not exists (
@@ -400,10 +401,17 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
     requested_codes = sorted({scoped_stock_code(item) for item in codes.split(",") if item.strip()})
     if "000000" in requested_codes:
         raise ValueError("000000 不是普通 A 股")
-    catalog_available, actions_available, halts_available = dated_stock_schema()
+    catalog_available, actions_available, halts_available = dated_stock_schema(strategy_halt_intervals=True)
     review_ctes = reviewed_actions_ctes(actions_available, "scope.trade_date <= (select last_day from query_bounds)")
     identity_join = dated_identity_join_sql("day_rows", catalog_available)
     independently_halted = independent_halt_sql("day_rows", halts_available)
+    valid_window_sample = """
+        day_rows.is_suspended is distinct from true
+        and day_rows.close > 0 and day_rows.close < 'Infinity'::float8
+        and day_rows.volume > 0 and day_rows.volume < 'Infinity'::float8
+        and day_rows.volume = trunc(day_rows.volume)
+        and day_rows.amount > 0 and day_rows.amount < 'Infinity'::float8
+    """
     is_open = """(
         select count(*) = 1 and bool_and(calendar.is_open is true)
         from ref.trade_calendar calendar
@@ -448,7 +456,7 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
                   and day_rows.trade_date < (select first_day from query_bounds)
                   and identity.state = 'active'
                   and {is_open}
-                  and day_rows.is_suspended is distinct from true
+                  and {valid_window_sample}
                   and not ({independently_halted})
                 order by day_rows.trade_date desc
                 limit 39
@@ -458,7 +466,7 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
             select * from seed_rows
             union all
             select day_rows.* from requested_rows day_rows
-            where day_rows.is_suspended is distinct from true and not day_rows.independently_halted
+            where {valid_window_sample} and not day_rows.independently_halted
         ),
         calculated_rows as (
             select
