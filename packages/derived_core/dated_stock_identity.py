@@ -33,7 +33,7 @@ def _outside_stock_sql(alias: str) -> str:
     return "(" + " or ".join(cases) + ") is true"
 
 
-def dated_stock_schema() -> tuple[bool, bool, bool]:
+def dated_stock_schema(*, strategy_halt_intervals: bool = False) -> tuple[bool, bool, bool]:
     from quotemux.infra.db.client import query_dataframe
 
     scan = query_dataframe("""
@@ -42,6 +42,14 @@ def dated_stock_schema() -> tuple[bool, bool, bool]:
             from pg_catalog.pg_class relation
             join pg_catalog.pg_namespace schema on schema.oid = relation.relnamespace
             where schema.nspname = 'audit' and relation.relname = 'stock_daily_recovery_scope'
+        ), suspension_history as (
+            select relation.oid,
+                (relation.relkind in ('r', 'p') and pg_catalog.has_schema_privilege(schema.oid, 'USAGE')
+                    and pg_catalog.has_table_privilege(relation.oid, 'SELECT')
+                    and not pg_catalog.row_security_active(relation.oid)) is true as readable
+            from pg_catalog.pg_class relation
+            join pg_catalog.pg_namespace schema on schema.oid = relation.relnamespace
+            where schema.nspname = 'fact' and relation.relname = 'stock_suspension_history'
         )
         select exists (
             select from pg_catalog.pg_class relation
@@ -71,27 +79,32 @@ def dated_stock_schema() -> tuple[bool, bool, bool]:
                     )
               )
         ) as actions, exists (
-            select from pg_catalog.pg_class relation
-            join pg_catalog.pg_namespace schema on schema.oid = relation.relnamespace
-            where schema.nspname = 'fact' and relation.relname = 'stock_suspension_history'
-              and pg_catalog.has_schema_privilege(schema.oid, 'USAGE')
-              and pg_catalog.has_table_privilege(relation.oid, 'SELECT')
-              and 8 = (
+            select from suspension_history relation
+            where relation.readable
+              and 5 = (
                   select count(*) from pg_catalog.pg_attribute a where a.attrelid = relation.oid
                     and not a.attisdropped and (
-                        (a.attname in ('market','code','status','source','source_marker')
+                        (a.attname in ('market','code','status')
                             and a.atttypid in ('text'::regtype,'varchar'::regtype,'bpchar'::regtype)) or
-                        (a.attname in ('suspend_start_date','suspend_end_date','resume_date') and a.atttypid = 'date'::regtype)
+                        (a.attname in ('suspend_start_date','suspend_end_date') and a.atttypid = 'date'::regtype)
                     )
               )
-        ) as halts, exists (
+              and (%s::boolean or 3 = (
+                  select count(*) from pg_catalog.pg_attribute a where a.attrelid = relation.oid
+                    and not a.attisdropped and (
+                        (a.attname in ('source','source_marker')
+                            and a.atttypid in ('text'::regtype,'varchar'::regtype,'bpchar'::regtype)) or
+                        (a.attname = 'resume_date' and a.atttypid = 'date'::regtype)
+                    )
+              ))
+        ) as halts, exists (select from suspension_history) as halts_present, exists (
             select from pg_catalog.pg_class relation
             join pg_catalog.pg_namespace schema on schema.oid = relation.relnamespace
             where (schema.nspname, relation.relname) in (
                 ('ref', 'stock'), ('ref', 'trade_calendar'), ('fact', 'stock_suspension_history')
             ) and pg_catalog.row_security_active(relation.oid)
         ) as incomplete_identity
-    """)
+    """, (strategy_halt_intervals,))
     if scan.empty:
         raise RuntimeError("local dated stock schema query did not complete")
     catalog, actions_present, actions, halts = scan.iloc[0][["catalog", "actions_present", "actions", "halts"]]
@@ -99,7 +112,7 @@ def dated_stock_schema() -> tuple[bool, bool, bool]:
     # databases that never installed the recovery table may use that fallback.
     if actions_present and not actions:
         raise RuntimeError("local dated identity cannot read audit.stock_daily_recovery_scope completely")
-    if scan.iloc[0]["incomplete_identity"]:
+    if scan.iloc[0]["incomplete_identity"] or (strategy_halt_intervals and scan.iloc[0]["halts_present"] and not halts):
         raise RuntimeError("local dated identity needs complete stock, calendar and suspension evidence")
     return bool(catalog), bool(actions), bool(halts)
 
@@ -261,17 +274,13 @@ def independent_halt_sql(alias: str, available: bool) -> str:
     if not available:
         return "false"
     return f"""
-        exists (
-            select from fact.stock_suspension_history halt
-            where (halt.market,halt.code,halt.suspend_start_date)=({alias}.market,{alias}.code,{alias}.trade_date)
-              and halt.suspend_end_date = {alias}.trade_date and halt.resume_date is null
-              and halt.status = 'suspended' and halt.source = 'Eastmoney.RPT_CUSTOM_SUSPEND_DATA_INTERFACE'
-              and halt.source_marker = 'suspend_tfp_em_active_on_trade_date'
-              and 1 = (
-                  select count(*) from fact.stock_suspension_history overlap
-                  where (overlap.market,overlap.code)=(halt.market,halt.code)
-                    and (overlap.suspend_start_date is null or overlap.suspend_start_date <= {alias}.trade_date)
-                    and (overlap.suspend_end_date is null or overlap.suspend_end_date >= {alias}.trade_date)
-              )
+        (
+            select count(*) = 1 and bool_and((
+                halt.status = 'suspended' and isfinite(halt.suspend_start_date) and isfinite(halt.suspend_end_date)
+            ) is true)
+            from fact.stock_suspension_history halt
+            where (halt.market,halt.code)=({alias}.market,{alias}.code)
+              and (halt.suspend_start_date is null or halt.suspend_start_date <= {alias}.trade_date)
+              and (halt.suspend_end_date is null or halt.suspend_end_date >= {alias}.trade_date)
         )
     """
