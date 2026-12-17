@@ -14,7 +14,7 @@ from quotemux.infra.provider_config import get_provider_api_key, get_provider_co
 from quotemux.source_packages.instance_context import current_config_value, current_secret_value
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES, intraday_quote_cache_needs_refresh
 from platform_models import AdjFactorItem, BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, BSECodeMappingItem, ExpressItem, ForecastItem, IndexCatalogItem, IndexMemberItem, IndexQuoteItem, MarketCapitalFlowItem, NameHistoryItem, ShareholderChangeItem, StockBasicInfo, StockFinancialStatementItem, StockMarginItem, StockMoneyFlowItem, StockQuoteItem, TechnicalFactorItem, TradingCalendarItem, TradingSessionItem
-from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts, stock_market_name
+from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts
 from .._stock_rows import STOCK_CODE_FIELDS, requested_stock_codes, scoped_stock_row_code
 from .rate_limit import call_tushare_api
 
@@ -75,8 +75,10 @@ TUSHARE_DAILY_SNAPSHOT_QUERY_FIELDS = ",".join(TUSHARE_DAILY_SNAPSHOT_FIELDS)
 # Tushare documents a 6,000-row single-query cap.  A-share full-market snapshots
 # are below it today; hitting it means the response may be truncated.
 TUSHARE_DAILY_SNAPSHOT_MAX_ROWS = 6000
-_TUSHARE_STOCK_TS_CODE = re.compile(r"([0-9]{6})\.(SH|SZ|BJ)\Z", flags=re.ASCII)
-_TUSHARE_SUFFIX_BY_MARKET = {"SHSE": "SH", "SZSE": "SZ", "BJSE": "BJ"}
+_TUSHARE_A_SHARE_PREFIXES_BY_SUFFIX = {
+    "SH": ("600", "601", "603", "605", "688"),
+    "SZ": ("000", "001", "002", "003", "300", "301", "302"),
+}
 _DAILY_SNAPSHOT_CACHE_NAMESPACE = ["stocks", "quotes", "daily-snapshot-v2"]
 _PRO_BAR_TOKEN_LOCK = threading.Lock()
 DEFAULT_TUSHARE_REQUEST_TIMEOUT_SECONDS = 10.0
@@ -366,8 +368,12 @@ def get_stock_name_history(code: str, start_date: str, end_date: str) -> list[Na
 
 def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -> list[AdjFactorItem]:
     del base_date
+    identity = _ordinary_a_share_identity(code)
+    if identity is None:
+        return []
+    normalized, suffix = identity
+    ts_code = f"{normalized}.{suffix}"
     pro = get_ts_pro()
-    ts_code = stock_code_to_ts(code)
     if pro is None or ts_code == "":
         return []
     start_value = format_date_value(start_date)
@@ -383,6 +389,11 @@ def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -
     if df is None or df.empty:
         return []
     work = df.copy()
+    if "ts_code" not in work.columns:
+        return []
+    identities = work["ts_code"].map(_canonical_snapshot_code)
+    if identities.isna().any() or identities.ne(normalized).any():
+        return []
     for column in ["trade_date", "adj_factor"]:
         if column not in work.columns:
             work[column] = None
@@ -737,7 +748,7 @@ def _stock_listing_board(code: str, exchange: str, provider_market: str) -> str:
 
 
 def get_adj_factor_snapshot(trade_date: str) -> list[AdjFactorItem]:
-    """Return the provider-native full-market adjustment-factor snapshot."""
+    """Return the in-scope Shanghai/Shenzhen ordinary A-share factor snapshot."""
     actual_date = _exact_daily_snapshot_date(trade_date)
     pro = get_ts_pro()
     if pro is None:
@@ -760,8 +771,8 @@ def get_adj_factor_snapshot(trade_date: str) -> list[AdjFactorItem]:
     seen_codes: set[str] = set()
     for row in frame.to_dict("records"):
         code = _canonical_snapshot_code(row["ts_code"])
-        if code is None or not code.startswith(("0", "3", "4", "6", "8", "920")):
-            raise RuntimeError(f"Tushare adjustment-factor snapshot has non-A-share identity: {row['ts_code']!r}")
+        if code is None:
+            continue
         row_date = _exact_daily_snapshot_date(row["trade_date"])
         if row_date != actual_date:
             raise RuntimeError(f"Tushare adjustment-factor snapshot returned {row_date} for requested {actual_date} ({code})")
@@ -1388,19 +1399,47 @@ def _exact_daily_snapshot_date(value: object) -> str:
 def _canonical_snapshot_code(ts_code: object) -> str | None:
     """Map ts_code to the core canonical code only when suffix and prefix agree.
 
-    ``000001.SH`` is the SSE index, not Ping An Bank, and ``399001.SZ`` is an
-    index despite its SZ suffix.  Both are excluded instead of polluting the
-    stock snapshot with a colliding identity.
+    Only Shanghai and Shenzhen ordinary A-share code families are included.
+    Index collisions, B shares, Hong Kong listings, BSE securities, CDRs and
+    mismatched or unknown suffixes are excluded.
     """
     text = str(ts_code).strip().upper()
-    match = _TUSHARE_STOCK_TS_CODE.fullmatch(text)
+    match = re.fullmatch(r"([0-9]{1,6})\.([A-Z]+)", text, flags=re.ASCII)
     if match is None:
         raise RuntimeError(f"Tushare daily snapshot has invalid ts_code: {ts_code!r}")
     code, suffix = match.groups()
-    expected_suffix = _TUSHARE_SUFFIX_BY_MARKET.get(stock_market_name(code), "")
-    if suffix != expected_suffix or code.startswith(("399", "899")):
+    if len(code) != 6:
+        return None
+    if suffix not in _TUSHARE_A_SHARE_PREFIXES_BY_SUFFIX:
+        return None
+    if not code.startswith(_TUSHARE_A_SHARE_PREFIXES_BY_SUFFIX[suffix]):
         return None
     return code
+
+
+def _ordinary_a_share_identity(code: object) -> tuple[str, str] | None:
+    text = str(code).strip().upper()
+    if "." in text:
+        left, right = text.split(".", 1)
+        if left in {"SHSE", "SZSE"}:
+            numeric = right
+            suffix = "SH" if left == "SHSE" else "SZ"
+        else:
+            numeric, suffix = left, right
+    else:
+        numeric, suffix = text, ""
+    if not re.fullmatch(r"[0-9]{6}", numeric, flags=re.ASCII):
+        return None
+    if suffix == "":
+        if numeric.startswith(_TUSHARE_A_SHARE_PREFIXES_BY_SUFFIX["SH"]):
+            suffix = "SH"
+        elif numeric.startswith(_TUSHARE_A_SHARE_PREFIXES_BY_SUFFIX["SZ"]):
+            suffix = "SZ"
+        else:
+            return None
+    if numeric.startswith(_TUSHARE_A_SHARE_PREFIXES_BY_SUFFIX.get(suffix, ())):
+        return numeric, suffix
+    return None
 
 
 def _snapshot_number(value: object, field_name: str, code: str) -> float:
@@ -1615,7 +1654,10 @@ def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
     fetched_df = _fetch_stock_daily_snapshot_frame(actual_trade_date)
     items = _stock_daily_snapshot_items_from_frame(fetched_df, actual_trade_date)
     if items:
-        write_cache_frame(cache_path, fetched_df)
+        scoped_frame = fetched_df.loc[
+            fetched_df["ts_code"].map(_canonical_snapshot_code).notna()
+        ].copy()
+        write_cache_frame(cache_path, scoped_frame)
     return items
 
 
