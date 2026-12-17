@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from functools import lru_cache
+import hashlib
 import math
 import re
 import threading
@@ -14,7 +15,7 @@ from quotemux.infra.provider_config import get_provider_api_key, get_provider_co
 from quotemux.source_packages.instance_context import current_config_value, current_secret_value
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES, intraday_quote_cache_needs_refresh
 from platform_models import AdjFactorItem, BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, BSECodeMappingItem, ExpressItem, ForecastItem, IndexCatalogItem, IndexMemberItem, IndexQuoteItem, MarketCapitalFlowItem, NameHistoryItem, ShareholderChangeItem, StockBasicInfo, StockFinancialStatementItem, StockMarginItem, StockMoneyFlowItem, StockQuoteItem, TechnicalFactorItem, TradingCalendarItem, TradingSessionItem
-from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts, stock_market_name
+from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts
 from .._stock_rows import STOCK_CODE_FIELDS, requested_stock_codes, scoped_stock_row_code
 from .._stock_scope import member_index_code
 from .helpers import constituent_code
@@ -78,9 +79,13 @@ TUSHARE_DAILY_SNAPSHOT_QUERY_FIELDS = ",".join(TUSHARE_DAILY_SNAPSHOT_FIELDS)
 # Tushare documents a 6,000-row single-query cap.  A-share full-market snapshots
 # are below it today; hitting it means the response may be truncated.
 TUSHARE_DAILY_SNAPSHOT_MAX_ROWS = 6000
-_TUSHARE_STOCK_TS_CODE = re.compile(r"([0-9]{6})\.(SH|SZ|BJ)\Z", flags=re.ASCII)
-_TUSHARE_SUFFIX_BY_MARKET = {"SHSE": "SH", "SZSE": "SZ", "BJSE": "BJ"}
-_DAILY_SNAPSHOT_CACHE_NAMESPACE = ["stocks", "quotes", "daily-snapshot-v2"]
+_TUSHARE_A_SHARE_PREFIXES_BY_SUFFIX = {
+    "SH": ("600", "601", "603", "605", "688"),
+    "SZ": ("000", "001", "002", "003", "300", "301", "302"),
+}
+_DAILY_SNAPSHOT_CACHE_NAMESPACE = ["stocks", "quotes", "daily-snapshot-v3"]
+_LEGACY_DAILY_SNAPSHOT_CACHE_NAMESPACE = ["stocks", "quotes", "daily-snapshot-v2"]
+_ADJ_FACTOR_SNAPSHOT_CACHE_NAMESPACE = ["stocks", "factors", "adj-snapshot-v2"]
 _PRO_BAR_TOKEN_LOCK = threading.Lock()
 DEFAULT_TUSHARE_REQUEST_TIMEOUT_SECONDS = 10.0
 
@@ -369,8 +374,12 @@ def get_stock_name_history(code: str, start_date: str, end_date: str) -> list[Na
 
 def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -> list[AdjFactorItem]:
     del base_date
+    identity = _ordinary_a_share_identity(code)
+    if identity is None:
+        return []
+    normalized, suffix = identity
+    ts_code = f"{normalized}.{suffix}"
     pro = get_ts_pro()
-    ts_code = stock_code_to_ts(code)
     if pro is None or ts_code == "":
         return []
     start_value = format_date_value(start_date)
@@ -386,6 +395,11 @@ def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -
     if df is None or df.empty:
         return []
     work = df.copy()
+    if "ts_code" not in work.columns:
+        return []
+    identities = work["ts_code"].map(_canonical_snapshot_code)
+    if identities.isna().any() or identities.ne(normalized).any():
+        return []
     for column in ["trade_date", "adj_factor"]:
         if column not in work.columns:
             work[column] = None
@@ -742,32 +756,100 @@ def _stock_listing_board(code: str, exchange: str, provider_market: str) -> str:
     return ""
 
 
-def get_adj_factor_snapshot(trade_date: str) -> list[AdjFactorItem]:
-    """Return the provider-native full-market adjustment-factor snapshot."""
+def _explicit_snapshot_targets(codes: list[str] | None) -> list[tuple[str, str]]:
+    """Validate the complete caller target list before any provider access."""
+    if not codes:
+        return []
+    targets: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for code in codes:
+        identity = _ordinary_a_share_identity(code)
+        if identity is None:
+            raise ValueError(f"snapshot target must be a Shanghai/Shenzhen ordinary A share: {code!r}")
+        if identity not in seen:
+            seen.add(identity)
+            targets.append(identity)
+    return targets
+
+
+def _snapshot_target_cache_key(codes: set[str]) -> str:
+    payload = ",".join(sorted(codes)).encode("ascii")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def get_adj_factor_snapshot(trade_date: str, codes: list[str] | None = None) -> list[AdjFactorItem]:
+    """Return adjustment factors only for an explicit set of ordinary A shares."""
+    targets = _explicit_snapshot_targets(codes)
+    if not targets:
+        return []
     actual_date = _exact_daily_snapshot_date(trade_date)
+    target_codes = [code for code, _suffix in targets]
+    target_key = _snapshot_target_cache_key(set(target_codes))
+    cache_path = build_cache_path("tushare", _ADJ_FACTOR_SNAPSHOT_CACHE_NAMESPACE, {"trade_date": actual_date.replace("-", ""), "codes": target_key})
+    cached_frame = read_cache_frame(cache_path)
+    try:
+        cached = _adj_factor_snapshot_items_from_frame(cached_frame, actual_date, set(target_codes))
+    except Exception:
+        cached = []
+        cached_frame = pd.DataFrame()
+    cached_by_code = {item.code: item for item in cached}
+    completed_codes = _snapshot_completed_codes(cached_frame, target_codes, actual_date) | set(cached_by_code)
+    if completed_codes >= set(target_codes):
+        return [cached_by_code[code] for code in sorted(cached_by_code)]
     pro = get_ts_pro()
     if pro is None:
         raise RuntimeError("Tushare adjustment-factor snapshot source is unavailable")
-    frame = call_tushare_api(
-        "adj_factor",
-        pro.adj_factor,
-        trade_date=actual_date.replace("-", ""),
-    )
-    if not isinstance(frame, pd.DataFrame):
-        raise RuntimeError("Tushare adjustment-factor snapshot response is not a DataFrame")
-    if len(frame.index) == 0:
+    frames: list[pd.DataFrame] = []
+    for code, suffix in targets:
+        if code in completed_codes:
+            continue
+        requested_ts_code = f"{code}.{suffix}"
+        frame = call_tushare_api("adj_factor", pro.adj_factor, ts_code=requested_ts_code, trade_date=actual_date.replace("-", ""))
+        if frame is None:
+            raise RuntimeError("Tushare adjustment-factor snapshot response is None")
+        if not isinstance(frame, pd.DataFrame):
+            raise RuntimeError("Tushare adjustment-factor snapshot response is not a DataFrame")
+        if not frame.empty:
+            if not frame.columns.is_unique:
+                raise RuntimeError("Tushare adjustment-factor snapshot response has duplicate columns")
+            missing_columns = [column for column in ("ts_code", "trade_date", "adj_factor") if column not in frame.columns]
+            if missing_columns:
+                raise RuntimeError("Tushare adjustment-factor snapshot response is missing columns: " + ", ".join(missing_columns))
+            response_codes = frame["ts_code"].astype(str).str.strip().str.upper()
+            if response_codes.ne(requested_ts_code).any():
+                raise RuntimeError(f"Tushare adjustment-factor snapshot returned an identity outside requested target {requested_ts_code}")
+            _adj_factor_snapshot_items_from_frame(frame, actual_date, {code})
+        frame = frame.copy()
+        if "_snapshot_complete" not in frame.columns:
+            frame["_snapshot_complete"] = False
+        marker = pd.DataFrame([{"ts_code": requested_ts_code, "trade_date": actual_date.replace("-", ""), "_snapshot_complete": True}])
+        frame = pd.concat([frame, marker], ignore_index=True)
+        cached_frame = _merge_snapshot_checkpoint(cached_frame, frame, target_codes, actual_date)
+        write_cache_frame(cache_path, cached_frame)
+        frames.append(frame)
+    fetched_frame = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["ts_code", "trade_date", "adj_factor"])
+    _adj_factor_snapshot_items_from_frame(fetched_frame, actual_date, set(target_codes))
+    pieces = [frame for frame in (cached_frame, fetched_frame) if not frame.empty]
+    combined = pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame(columns=["ts_code", "trade_date", "adj_factor"])
+    if not combined.empty:
+        combined = _merge_snapshot_checkpoint(pd.DataFrame(), combined, target_codes, actual_date)
+    items = _adj_factor_snapshot_items_from_frame(combined, actual_date, set(target_codes))
+    if items:
+        write_cache_frame(cache_path, combined)
+    return items
+
+
+def _adj_factor_snapshot_items_from_frame(frame: pd.DataFrame, actual_date: str, target_codes: set[str]) -> list[AdjFactorItem]:
+    if frame.empty:
         return []
-    if not frame.columns.is_unique:
-        raise RuntimeError("Tushare adjustment-factor snapshot response has duplicate columns")
-    missing_columns = [column for column in ("ts_code", "trade_date", "adj_factor") if column not in frame.columns]
-    if missing_columns:
-        raise RuntimeError("Tushare adjustment-factor snapshot response is missing columns: " + ", ".join(missing_columns))
+    if "_snapshot_complete" in frame.columns:
+        frame = frame[~frame["_snapshot_complete"].fillna(False).astype(bool)]
     items: list[AdjFactorItem] = []
     seen_codes: set[str] = set()
     for row in frame.to_dict("records"):
         code = _canonical_snapshot_code(row["ts_code"])
-        if code is None or not code.startswith(("0", "3", "4", "6", "8", "920")):
-            raise RuntimeError(f"Tushare adjustment-factor snapshot has non-A-share identity: {row['ts_code']!r}")
+        if code is None or code not in target_codes:
+            continue
         row_date = _exact_daily_snapshot_date(row["trade_date"])
         if row_date != actual_date:
             raise RuntimeError(f"Tushare adjustment-factor snapshot returned {row_date} for requested {actual_date} ({code})")
@@ -777,14 +859,56 @@ def get_adj_factor_snapshot(trade_date: str) -> list[AdjFactorItem]:
         if factor <= 0:
             raise RuntimeError(f"Tushare adjustment-factor snapshot has non-positive adj_factor for {code}")
         seen_codes.add(code)
-        items.append(
-            AdjFactorItem(
-                code=code,
-                trade_date=row_date.replace("-", ""),
-                adj_factor=factor,
-            )
-        )
+        items.append(AdjFactorItem(code=code, trade_date=row_date.replace("-", ""), adj_factor=factor))
     return sorted(items, key=lambda item: (item.trade_date, item.code))
+
+
+def _cached_adj_factor_snapshot_items(cache_path: object, trade_date: str, target_codes: set[str]) -> list[AdjFactorItem]:
+    frame = read_cache_frame(cache_path)
+    try:
+        return _adj_factor_snapshot_items_from_frame(frame, trade_date, target_codes)
+    except Exception:
+        return []
+
+
+def _snapshot_completed_codes(frame: pd.DataFrame, target_codes: list[str] | set[str], trade_date: str) -> set[str]:
+    completed: set[str] = set()
+    if frame.empty or "ts_code" not in frame.columns or "trade_date" not in frame.columns:
+        return completed
+    if "_snapshot_complete" not in frame.columns:
+        return completed
+    for row in frame.loc[frame["_snapshot_complete"].fillna(False).astype(bool)].to_dict("records"):
+        code = _canonical_snapshot_code(row.get("ts_code"))
+        try:
+            row_date = _exact_daily_snapshot_date(row.get("trade_date"))
+        except (TypeError, ValueError):
+            continue
+        if code in target_codes and row_date == trade_date:
+            completed.add(code)
+    return completed
+
+
+def _merge_snapshot_checkpoint(existing: pd.DataFrame, incoming: pd.DataFrame, target_codes: list[str] | set[str], trade_date: str) -> pd.DataFrame:
+    pieces = [frame for frame in (existing, incoming) if not frame.empty]
+    if not pieces:
+        return pd.DataFrame()
+    combined = pd.concat(pieces, ignore_index=True)
+    if "ts_code" not in combined.columns or "trade_date" not in combined.columns:
+        return pd.DataFrame()
+    def normalized_code(value: object) -> str | None:
+        try:
+            return _canonical_snapshot_code(value)
+        except RuntimeError:
+            return None
+    def normalized_date(value: object) -> str:
+        try:
+            return _exact_daily_snapshot_date(value)
+        except (TypeError, ValueError):
+            return ""
+    codes = combined["ts_code"].map(normalized_code)
+    dates = combined["trade_date"].map(normalized_date)
+    combined = combined.loc[codes.isin(target_codes) & dates.eq(trade_date)].copy()
+    return combined.drop_duplicates(subset=["ts_code", "trade_date", "_snapshot_complete"], keep="last") if "_snapshot_complete" in combined.columns else combined.drop_duplicates(subset=["ts_code", "trade_date"], keep="last")
 
 
 def get_industry_member_history(board_code: str, start_date: str, end_date: str) -> list[BoardMemberHistoryItem]:
@@ -1353,6 +1477,11 @@ def _fetch_stock_quotes_frame(code: str, freq: str, start_dt: datetime | None, e
         return pd.DataFrame()
     if freq == "1m":
         return _normalize_tushare_intraday_frame(df, code, freq, adjust)
+    if "ts_code" in df.columns:
+        response_codes = df["ts_code"].astype(str).str.strip().str.upper()
+        expected_ts_code = stock_code_to_ts(code)
+        if response_codes.ne(expected_ts_code).any():
+            raise RuntimeError(f"Tushare pro_bar response identity mismatch: requested {expected_ts_code}")
     time_column = "trade_time" if "trade_time" in df.columns else "trade_date"
     volume_column = "vol" if "vol" in df.columns else "volume"
     work = df.copy().sort_values(time_column)
@@ -1398,19 +1527,47 @@ def _exact_daily_snapshot_date(value: object) -> str:
 def _canonical_snapshot_code(ts_code: object) -> str | None:
     """Map ts_code to the core canonical code only when suffix and prefix agree.
 
-    ``000001.SH`` is the SSE index, not Ping An Bank, and ``399001.SZ`` is an
-    index despite its SZ suffix.  Both are excluded instead of polluting the
-    stock snapshot with a colliding identity.
+    Only Shanghai and Shenzhen ordinary A-share code families are included.
+    Index collisions, B shares, Hong Kong listings, BSE securities, CDRs and
+    mismatched or unknown suffixes are excluded.
     """
     text = str(ts_code).strip().upper()
-    match = _TUSHARE_STOCK_TS_CODE.fullmatch(text)
+    match = re.fullmatch(r"([0-9]{1,6})\.([A-Z]+)", text, flags=re.ASCII)
     if match is None:
         raise RuntimeError(f"Tushare daily snapshot has invalid ts_code: {ts_code!r}")
     code, suffix = match.groups()
-    expected_suffix = _TUSHARE_SUFFIX_BY_MARKET.get(stock_market_name(code), "")
-    if suffix != expected_suffix or code.startswith(("399", "899")):
+    if len(code) != 6:
+        return None
+    if suffix not in _TUSHARE_A_SHARE_PREFIXES_BY_SUFFIX:
+        return None
+    if not code.startswith(_TUSHARE_A_SHARE_PREFIXES_BY_SUFFIX[suffix]):
         return None
     return code
+
+
+def _ordinary_a_share_identity(code: object) -> tuple[str, str] | None:
+    text = str(code).strip().upper()
+    if "." in text:
+        left, right = text.split(".", 1)
+        if left in {"SHSE", "SZSE"}:
+            numeric = right
+            suffix = "SH" if left == "SHSE" else "SZ"
+        else:
+            numeric, suffix = left, right
+    else:
+        numeric, suffix = text, ""
+    if not re.fullmatch(r"[0-9]{6}", numeric, flags=re.ASCII):
+        return None
+    if suffix == "":
+        if numeric.startswith(_TUSHARE_A_SHARE_PREFIXES_BY_SUFFIX["SH"]):
+            suffix = "SH"
+        elif numeric.startswith(_TUSHARE_A_SHARE_PREFIXES_BY_SUFFIX["SZ"]):
+            suffix = "SZ"
+        else:
+            return None
+    if numeric.startswith(_TUSHARE_A_SHARE_PREFIXES_BY_SUFFIX.get(suffix, ())):
+        return numeric, suffix
+    return None
 
 
 def _snapshot_number(value: object, field_name: str, code: str) -> float:
@@ -1432,6 +1589,10 @@ def _stock_daily_snapshot_items_from_frame(frame: pd.DataFrame, trade_date: str)
         raise RuntimeError("Tushare daily snapshot response is not a DataFrame")
     if frame.empty:
         return []
+    if "_snapshot_complete" in frame.columns:
+        frame = frame[~frame["_snapshot_complete"].fillna(False).astype(bool)]
+        if frame.empty:
+            return []
     missing_columns = [column for column in TUSHARE_DAILY_SNAPSHOT_FIELDS if column not in frame.columns]
     if missing_columns:
         raise RuntimeError(
@@ -1495,26 +1656,37 @@ def _stock_daily_snapshot_items_from_frame(frame: pd.DataFrame, trade_date: str)
     return [items_by_code[code] for code in sorted(items_by_code)]
 
 
-def _fetch_stock_daily_snapshot_frame(trade_date: str) -> pd.DataFrame:
+def _fetch_stock_daily_snapshot_frame(trade_date: str, targets: list[tuple[str, str]]) -> pd.DataFrame:
     pro = get_ts_pro()
     if pro is None:
-        return pd.DataFrame()
-    try:
-        frame = call_tushare_api(
-            "daily",
-            pro.daily,
-            trade_date=trade_date.replace("-", ""),
-            fields=TUSHARE_DAILY_SNAPSHOT_QUERY_FIELDS,
-        )
-    except TimeoutError:
-        raise
-    except Exception:
-        return pd.DataFrame()
-    if frame is None:
-        return pd.DataFrame()
-    if not isinstance(frame, pd.DataFrame):
-        raise RuntimeError("Tushare daily snapshot response is not a DataFrame")
-    return frame
+        raise RuntimeError("Tushare daily snapshot source is unavailable")
+    frames: list[pd.DataFrame] = []
+    for code, suffix in targets:
+        requested_ts_code = f"{code}.{suffix}"
+        try:
+            frame = call_tushare_api(
+                "daily",
+                pro.daily,
+                ts_code=requested_ts_code,
+                trade_date=trade_date.replace("-", ""),
+                fields=TUSHARE_DAILY_SNAPSHOT_QUERY_FIELDS,
+            )
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"Tushare daily snapshot request failed for {requested_ts_code}") from exc
+        if frame is None:
+            raise RuntimeError(f"Tushare daily snapshot response is None for {requested_ts_code}")
+        if not isinstance(frame, pd.DataFrame):
+            raise RuntimeError("Tushare daily snapshot response is not a DataFrame")
+        if not frame.empty:
+            if "ts_code" not in frame.columns:
+                raise RuntimeError("Tushare daily snapshot response is missing ts_code")
+            response_codes = frame["ts_code"].astype(str).str.strip().str.upper()
+            if response_codes.ne(requested_ts_code).any():
+                raise RuntimeError(f"Tushare daily snapshot returned an identity outside requested target {requested_ts_code}")
+            frames.append(frame)
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
 def _frame_to_stock_quotes(df: pd.DataFrame, freq: str) -> list[StockQuoteItem]:
@@ -1557,9 +1729,12 @@ def get_stock_quotes(
 ) -> list[StockQuoteItem]:
     if freq == "tick":
         return []
+    targets = _explicit_snapshot_targets(codes)
+    if not targets:
+        return []
     request_start_dt, request_end_dt = build_time_bounds(trade_date, start_date, end_date, start_time, end_time, count, freq in INTRADAY_RULES)
     items: list[StockQuoteItem] = []
-    for code in codes:
+    for code, _suffix in targets:
         cache_path = build_cache_path("tushare", ["stocks", "quotes"], {"code": normalize_stock_code(code), "freq": freq, "adjust": adjust})
         cache_df = read_cache_frame(cache_path)
         fetch_start_dt = request_start_dt
@@ -1606,32 +1781,71 @@ def _cached_stock_daily_snapshot_items(cache_path, trade_date: str) -> list[Stoc
         return []
 
 
-def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
-    """Return Tushare's exact-date, unadjusted full-market A-share snapshot.
+def get_stock_daily_snapshot_full(trade_date: str, codes: list[str] | None = None) -> list[StockQuoteItem]:
+    """Return exact-date unadjusted daily rows for explicitly targeted A shares.
 
-    The endpoint requests the documented ``daily`` identity/OHLCVA fields for one
-    trade date.  Missing codes (for example suspended stocks) are not filled
-    with synthetic rows: only rows actually returned by Tushare are published.
+    An omitted or empty target list returns immediately.  Each requested code is
+    fetched separately, and absent rows are not filled with synthetic data.
     """
+    targets = _explicit_snapshot_targets(codes)
+    if not targets:
+        return []
     actual_trade_date = _exact_daily_snapshot_date(trade_date)
+    target_codes = {code for code, _suffix in targets}
+    target_key = _snapshot_target_cache_key(target_codes)
     cache_path = build_cache_path(
         "tushare",
         _DAILY_SNAPSHOT_CACHE_NAMESPACE,
-        {"trade_date": actual_trade_date.replace("-", "")},
+        {"trade_date": actual_trade_date.replace("-", ""), "codes": target_key},
     )
-    cached_items = _cached_stock_daily_snapshot_items(cache_path, actual_trade_date)
-    if cached_items:
-        return cached_items
-    fetched_df = _fetch_stock_daily_snapshot_frame(actual_trade_date)
-    items = _stock_daily_snapshot_items_from_frame(fetched_df, actual_trade_date)
-    if items:
-        write_cache_frame(cache_path, fetched_df)
+    cached_frame = read_cache_frame(cache_path)
+    try:
+        cached_items = _stock_daily_snapshot_items_from_frame(cached_frame, actual_trade_date)
+    except Exception:
+        cached_items = []
+        cached_frame = pd.DataFrame()
+    cached_by_code = {item.code: item for item in cached_items if item.code in target_codes}
+    completed_codes = _snapshot_completed_codes(cached_frame, target_codes, actual_trade_date) | set(cached_by_code)
+    if cached_by_code:
+        cached_markers = pd.DataFrame([
+            {"ts_code": f"{code}.{_ordinary_a_share_identity(code)[1]}", "trade_date": actual_trade_date.replace("-", ""), "_snapshot_complete": True}
+            for code in sorted(cached_by_code)
+        ])
+        cached_frame = pd.concat([cached_frame, cached_markers], ignore_index=True)
+    if completed_codes >= target_codes:
+        return [cached_by_code[code] for code in sorted(cached_by_code)]
+    # The pre-v3 cache is a read-only mixed-market full snapshot.  It is useful
+    # only when it contains every requested code, and its parser filters scope.
+    legacy_path = build_cache_path("tushare", _LEGACY_DAILY_SNAPSHOT_CACHE_NAMESPACE, {"trade_date": actual_trade_date.replace("-", "")})
+    legacy_items = _cached_stock_daily_snapshot_items(legacy_path, actual_trade_date)
+    legacy_by_code = {item.code: item for item in legacy_items if item.code in target_codes}
+    if len(legacy_by_code) == len(target_codes):
+        return [legacy_by_code[code] for code in sorted(legacy_by_code)]
+    items_by_code = dict(cached_by_code)
+    items_by_code.update(legacy_by_code)
+    for code, suffix in targets:
+        if code in completed_codes:
+            continue
+        fetched_df = _fetch_stock_daily_snapshot_frame(actual_trade_date, [(code, suffix)])
+        fetched_items = _stock_daily_snapshot_items_from_frame(fetched_df, actual_trade_date)
+        if any(item.code != code for item in fetched_items):
+            raise RuntimeError("Tushare daily snapshot returned a code outside the requested target set")
+        items_by_code.update({item.code: item for item in fetched_items})
+        marker = pd.DataFrame([{
+            "ts_code": f"{code}.{suffix}",
+            "trade_date": actual_trade_date.replace("-", ""),
+            "_snapshot_complete": True,
+        }])
+        checkpoint = pd.concat([fetched_df, marker], ignore_index=True)
+        cached_frame = _merge_snapshot_checkpoint(cached_frame, checkpoint, target_codes, actual_trade_date)
+        write_cache_frame(cache_path, cached_frame)
+    items = [items_by_code[code] for code in sorted(items_by_code)]
     return items
 
 
-def get_stock_daily_snapshot(trade_date: str) -> list[StockQuoteItem]:
-    """Compatibility alias for the full-market exact-date snapshot handler."""
-    return get_stock_daily_snapshot_full(trade_date)
+def get_stock_daily_snapshot(trade_date: str, codes: list[str] | None = None) -> list[StockQuoteItem]:
+    """Compatibility alias for explicitly targeted exact-date snapshots."""
+    return get_stock_daily_snapshot_full(trade_date, codes)
 
 
 def _rsi(series: pd.Series, period: int) -> pd.Series:

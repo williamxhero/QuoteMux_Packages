@@ -1,6 +1,6 @@
 {
   "package_id": "tushare",
-  "version": "2026.4.30",
+  "version": "2026.4.31",
   "source_name": "tushare",
   "display_name": "Tushare",
   "description": "Tushare 数据源。",
@@ -220,7 +220,7 @@
       "support_level": "native",
       "handler_name": "get_adj_factor_snapshot",
       "mergeable": false,
-      "notes": "Tushare adj_factor full-market trade-date snapshot"
+      "notes": "Tushare adj_factor trade-date snapshot requires explicit Shanghai/Shenzhen ordinary A-share ts_code targets and requests each target separately"
     },
     {
       "capability_id": "stocks.catalog",
@@ -542,7 +542,7 @@
       "support_level": "native",
       "handler_name": "get_stock_daily_snapshot_full",
       "mergeable": true,
-      "notes": "Tushare daily exact-date full-market A-share unadjusted snapshot; requests ts_code,trade_date,open,high,low,close,pre_close,change,pct_chg,vol,amount; volume=vol*100 shares, amount=amount*1000 yuan; no adj_factor; absent codes (including suspended) are not synthesized; ST/suspension flags are not inferred."
+      "notes": "Tushare daily exact-date unadjusted snapshot requires explicit Shanghai/Shenzhen ordinary A-share targets and requests each target separately with ts_code,trade_date,open,high,low,close,pre_close,change,pct_chg,vol,amount; volume=vol*100 shares, amount=amount*1000 yuan; no adj_factor; absent codes (including suspended) are not synthesized; ST/suspension flags are not inferred."
     },
     {
       "capability_id": "stocks.quotes.intraday",
