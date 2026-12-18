@@ -119,6 +119,10 @@ def _extract_stock_rows(page: Page) -> list[LimitStock]:
             raise RuntimeError(f"东方财富涨跌停列表返回了无效股票代码: {code}")
         if name == "":
             raise RuntimeError(f"东方财富涨跌停列表返回了空股票名称: {code}")
+        # 个股采集范围仅包含沪深普通 A 股。B 股、北交所和其他证券
+        # 可能出现在同一网页表格中，直接跳过并保留后续 A 股行。
+        if not re.fullmatch(r"(?:60|68|00|30)\d{4}", code):
+            continue
         result.append({"code": code, "name": name})
     return result
 

@@ -48,6 +48,11 @@ def _market_for_code(code: str) -> str:
     return "bj"
 
 
+def _is_in_scope_a_share(code: str) -> bool:
+    """Return whether a six-digit code is a Shanghai/Shenzhen ordinary A share."""
+    return bool(re.fullmatch(r"(?:60|68|00|30)\d{4}", str(code).strip()))
+
+
 def _limit_side(value: object) -> str:
     text = str(value).strip()
     if text == "limit_up":
@@ -206,7 +211,7 @@ def _limit_pool_items(trade_date: str) -> list[LimitOrderAmountItem]:
             captured_at="",
         )
         for row in rows
-        if re.fullmatch(r"[0-9]{6}", str(row[2]).zfill(6))
+        if _is_in_scope_a_share(str(row[2]).zfill(6))
     ]
 
 
@@ -238,6 +243,8 @@ def get_limit_order_amount(*args: object) -> list[LimitOrderAmountItem]:
         code = str(row[2]).zfill(6)
         limit_side = _limit_side(row[1])
         if not re.fullmatch(r"[0-9]{6}", code):
+            continue
+        if not _is_in_scope_a_share(code):
             continue
         if limit_side == "up":
             order_price = _float_value(row[5])
