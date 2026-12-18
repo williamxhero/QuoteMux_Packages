@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import re
 import math
 from typing import Any
 
@@ -37,7 +38,7 @@ def _normalise_code(value: object) -> str:
     text = str(value).strip()
     if text.endswith((".SH", ".SZ", ".BJ")):
         text = text[:-3]
-    if not text.isdigit() or len(text) != 6:
+    if not re.fullmatch(r"(?:00|30|60|68)\d{4}", text):
         raise FreeStockdbError(f"invalid stock code: {value!r}")
     return text
 
