@@ -390,10 +390,13 @@ def get_concept_members(concept_id: str, trade_date: str) -> list[BoardMemberIte
         for row in rows:
             if str(row[2]).strip() != concept_code:
                 continue
+            code = str(row[3]).zfill(6)
+            if not _is_in_scope_a_share(code):
+                continue
             items.append(
                 BoardMemberItem(
                     board_code=concept_code,
-                    code=str(row[3]).zfill(6),
+                    code=code,
                     name="",
                     join_date=_date_text(str(row[1])),
                 )
