@@ -35,11 +35,16 @@ def _endpoint() -> tuple[str, int]:
 
 
 def _normalise_code(value: object) -> str:
-    text = str(value).strip()
-    if text.endswith((".SH", ".SZ", ".BJ")):
+    text = str(value).strip().upper()
+    suffix_market = {".SH": "sh", ".SZ": "sz", ".BJ": "bj"}
+    declared_market = next((market for suffix, market in suffix_market.items() if text.endswith(suffix)), None)
+    if declared_market is not None:
         text = text[:-3]
     if not re.fullmatch(r"(?:00|30|60|68)\d{4}", text):
         raise FreeStockdbError(f"invalid stock code: {value!r}")
+    actual_market = "sh" if text.startswith(("60", "68")) else "sz"
+    if declared_market is not None and declared_market != actual_market:
+        raise FreeStockdbError(f"stock market conflicts with code: {value!r}")
     return text
 
 
