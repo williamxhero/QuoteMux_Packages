@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import re
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -49,6 +50,10 @@ DEFAULT_LOOKBACK_DAYS = 30
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
+def _is_in_scope_a_share(code: str) -> bool:
+    return bool(re.fullmatch(r"(?:00|30|60|68)\d{4}", normalize_stock_code(code)))
+
+
 @dataclass(frozen=True)
 class CurrentStockPriceSnapshot:
     code: str
@@ -76,6 +81,8 @@ def get_current_stock_price_snapshots(codes: list[str], effective_now: str) -> l
     snapshots: list[CurrentStockPriceSnapshot] = []
     for _, row in result.iterrows():
         code = normalize_stock_code(str(row.get("代码", "")))
+        if not _is_in_scope_a_share(code):
+            continue
         price = _float_value(row.get("最新价", row.get("收盘")))
         if code not in requested or price is None or price <= 0:
             continue
@@ -488,6 +495,8 @@ def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
     items: list[StockQuoteItem] = []
     for _, row in result.iterrows():
         code = normalize_stock_code(str(row.get("代码", "")))
+        if not _is_in_scope_a_share(code):
+            continue
         row_trade_date = _snapshot_trade_date(row, actual_trade_date)
         if code == "" or row_trade_date != actual_trade_date:
             continue
