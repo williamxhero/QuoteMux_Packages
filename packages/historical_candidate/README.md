@@ -6,6 +6,8 @@
 
 `stocks.indicators.money_flow.source_native` 读取 `candidate_sources.supermind_iwencai` 中的 `active_buy_xl_l_m_amount` 和 `active_sell_xl_l_m_amount`，同时返回 `source=supermind_iwencai`。这些字段保持原始名称和来源身份，供开发、诊断和回测使用。
 
+`stocks.indicators.dividend_source_native` 读取 `QUOTEMUX_HISTORICAL_DIVIDEND_CANDIDATE_ROOT` 指向的最新股息候选聚合，逐证券返回 Eastmoney、Sina HTML 和 Yahoo Chart 的 source-specific 候选值及状态。结果保留原始来源字段，不映射正式估值字段。
+
 ## 开发环境用法
 
 将 `QUOTEMUX_HISTORICAL_CANDIDATE_ROOT` 指向包含 `merged-candidate-v2/rows.json` 和 `manifest.json` 的归档根目录，再在开发 profile 的 `stocks.indicators.money_flow.snapshot` source order 中显式加入 `historical_candidate`。不要把它加入正式 backfill profile。直接调用 handler 也可用于离线回测，调用前会校验 `rows_sha256`。
