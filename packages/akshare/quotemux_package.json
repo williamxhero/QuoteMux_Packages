@@ -290,7 +290,7 @@
       "support_level": "partial",
       "handler_name": "get_adj_factors",
       "mergeable": true,
-      "notes": "使用 AKShare B 股日线与后复权因子生成逐交易日复权因子"
+      "notes": "使用 AKShare 沪深普通 A 股日线与后复权因子生成逐交易日复权因子"
     },
     {
       "capability_id": "stocks.quotes.daily",

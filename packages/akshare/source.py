@@ -241,6 +241,11 @@ def _stock_market(code: str) -> str:
     return "sz"
 
 
+def _is_in_scope_a_share(code: str) -> bool:
+    """Return whether a code is a Shanghai/Shenzhen ordinary A-share code."""
+    return bool(re.fullmatch(r"(?:000|001|002|003|300|301|302|600|601|603|605|688)\d{3}", normalize_stock_code(code)))
+
+
 def _akshare_stock_symbol(code: str) -> str:
     normalized_code = normalize_stock_code(code)
     if normalized_code.startswith(("5", "6", "9")):
@@ -253,7 +258,7 @@ def _akshare_stock_symbol(code: str) -> str:
 def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -> list[AdjFactorItem]:
     del base_date
     normalized_code = normalize_stock_code(code)
-    if not normalized_code.startswith(("2", "9")):
+    if not _is_in_scope_a_share(normalized_code):
         return []
     start_value = format_date_value(start_date)
     end_value = format_date_value(end_date)
@@ -262,16 +267,16 @@ def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -
     symbol = _akshare_stock_symbol(normalized_code)
     try:
         daily = _call_ak(
-            "stock_zh_b_daily",
-            ak.stock_zh_b_daily,
+            "stock_zh_a_daily",
+            ak.stock_zh_a_daily,
             symbol=symbol,
             start_date=start_value.replace("-", ""),
             end_date=end_value.replace("-", ""),
             adjust="",
         )
         factors = _call_ak(
-            "stock_zh_b_daily_hfq_factor",
-            ak.stock_zh_b_daily,
+            "stock_zh_a_daily_hfq_factor",
+            ak.stock_zh_a_daily,
             symbol=symbol,
             start_date=start_value.replace("-", ""),
             end_date=end_value.replace("-", ""),
@@ -457,11 +462,14 @@ def _fetch_index_daily_frame(index_code: str, freq: str, start_dt: datetime, end
     if _is_single_day_window(request_start_dt, end_dt):
         request_start_dt = request_start_dt - timedelta(days=10)
     if freq == "1d":
-        # The endpoint returns history: keep its actual preceding session for
-        # daily metrics even when a holiday puts it outside a short lookback.
-        previous = work[work["trade_time"] < start_dt].sort_values("trade_time").tail(1)
         target = work[(work["trade_time"] >= start_dt) & (work["trade_time"] <= end_dt)]
-        work = pd.concat([previous, target], ignore_index=True)
+        if _is_single_day_window(start_dt, end_dt):
+            # A single-day read retains the preceding session for context used
+            # by daily change calculations. Multi-day reads remain exact.
+            previous = work[work["trade_time"] < start_dt].sort_values("trade_time").tail(1)
+            work = pd.concat([previous, target], ignore_index=True)
+        else:
+            work = target
     else:
         work = work[(work["trade_time"] >= request_start_dt) & (work["trade_time"] <= end_dt)]
     work, _ = calibrate_quote_units(work)
@@ -576,6 +584,8 @@ def get_stock_quotes(
     items: list[StockQuoteItem] = []
     for code in codes:
         normalized_code = normalize_stock_code(code)
+        if not _is_in_scope_a_share(normalized_code):
+            continue
         cache_path = build_cache_path("akshare", ["stocks", "quotes"], {"code": normalized_code, "freq": freq, "adjust": adjust})
         cache_df = read_cache_frame(cache_path)
         filtered_cache = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
@@ -1015,7 +1025,7 @@ def get_board_members(board_code: str, trade_date: str) -> list[BoardMemberItem]
     items: list[BoardMemberItem] = []
     for _, row in result.iterrows():
         code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
-        if code == "":
+        if not _is_in_scope_a_share(code):
             continue
         code = code.zfill(6)
         items.append(
@@ -2374,7 +2384,7 @@ def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
     items: list[StockQuoteItem] = []
     for _, row in result.iterrows():
         code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
-        if code == "":
+        if not _is_in_scope_a_share(code):
             continue
         pre_close = _float_value(row.get("昨收", row.get("昨日收盘")))
         close = _float_value(row.get("最新价", row.get("收盘")))
@@ -2410,7 +2420,7 @@ def _limit_order_amount_items_from_frame(frame: pd.DataFrame, trade_date: str, l
     items: list[LimitOrderAmountItem] = []
     for _, row in frame.iterrows():
         code = normalize_stock_code(_row_text_by_columns(row, ("代码", "证券代码")))
-        if code == "":
+        if not _is_in_scope_a_share(code):
             continue
         price = _float_value(row.get("最新价"))
         items.append(
