@@ -4,6 +4,8 @@
 
 读取时校验 JSON 数组、目标交易日、唯一市场代码键和沪深普通 A 股号段。返回资金流四个字段和可用的市场指标字段，原文件中的缺失值保持 `null`。当前归档的 `active_buy_amount` 仍为空，因此该 provider 的支持级别是 `partial`，`formal_admission=false`，不得加入正式回补 source order。原始文件、来源和哈希由候选归档目录维护。
 
+`stocks.indicators.money_flow.source_native` 读取 `candidate_sources.supermind_iwencai` 中的 `active_buy_xl_l_m_amount` 和 `active_sell_xl_l_m_amount`，同时返回 `source=supermind_iwencai`。这些字段保持原始名称和来源身份，供开发、诊断和回测使用。
+
 ## 开发环境用法
 
 将 `QUOTEMUX_HISTORICAL_CANDIDATE_ROOT` 指向包含 `merged-candidate-v2/rows.json` 和 `manifest.json` 的归档根目录，再在开发 profile 的 `stocks.indicators.money_flow.snapshot` source order 中显式加入 `historical_candidate`。不要把它加入正式 backfill profile。直接调用 handler 也可用于离线回测，调用前会校验 `rows_sha256`。

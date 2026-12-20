@@ -48,6 +48,13 @@
       "notes": "只读取 QUOTEMUX_HISTORICAL_CANDIDATE_ROOT 下的 candidate 归档。返回的缺失字段保持 null，formal_admission=false，不得作为正式回补来源。"
     },
     {
+      "capability_id": "stocks.indicators.money_flow.source_native",
+      "support_level": "partial",
+      "handler_name": "get_stock_money_flow_source_native_snapshot",
+      "mergeable": false,
+      "notes": "只返回 candidate_sources.supermind_iwencai 中的原始 XL/L/M 主动买卖金额和来源标识。字段保持 active_buy_xl_l_m_amount / active_sell_xl_l_m_amount 命名，不映射 active_buy_amount，不加入正式 source order。"
+    },
+    {
       "capability_id": "stocks.indicators.daily_basic",
       "support_level": "partial",
       "handler_name": "get_stock_daily_basic",
@@ -79,6 +86,7 @@
     "get_adj_factors": "quotemux_packages.historical_candidate.source:get_adj_factors",
     "get_index_quotes": "quotemux_packages.historical_candidate.source:get_index_quotes",
     "get_stock_money_flow_snapshot": "quotemux_packages.historical_candidate.source:get_stock_money_flow_snapshot",
+    "get_stock_money_flow_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_money_flow_source_native_snapshot",
     "get_stock_daily_basic": "quotemux_packages.historical_candidate.source:get_stock_daily_basic",
     "get_stock_daily_valuation": "quotemux_packages.historical_candidate.source:get_stock_daily_valuation",
     "get_stock_daily_market_value": "quotemux_packages.historical_candidate.source:get_stock_daily_market_value"
