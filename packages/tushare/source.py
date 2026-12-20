@@ -1420,7 +1420,12 @@ def _stock_daily_snapshot_items_from_frame(frame: pd.DataFrame, trade_date: str)
         raise RuntimeError("Tushare daily snapshot response is not a DataFrame")
     if frame.empty:
         return []
-    missing_columns = [column for column in TUSHARE_DAILY_SNAPSHOT_FIELDS if column not in frame.columns]
+    # The fetcher exposes a normalized frame for cache/readback. Keep accepting
+    # the provider-native ``vol`` shape as well so old cache files remain usable.
+    required_columns = tuple(column for column in TUSHARE_DAILY_SNAPSHOT_FIELDS if column != "vol")
+    missing_columns = [column for column in required_columns if column not in frame.columns]
+    if "vol" not in frame.columns and "volume2" not in frame.columns:
+        missing_columns.append("vol or volume2")
     if missing_columns:
         raise RuntimeError(
             "Tushare daily snapshot response is missing columns: " + ", ".join(missing_columns)
@@ -1451,11 +1456,16 @@ def _stock_daily_snapshot_items_from_frame(frame: pd.DataFrame, trade_date: str)
                 "pre_close",
                 "change",
                 "pct_chg",
-                "vol",
-                "amount",
             )
         }
-        if any(numbers[field_name] < 0 for field_name in ("open", "high", "low", "close", "pre_close", "vol", "amount")):
+        normalized_volume = "vol" not in frame.columns and "volume2" in frame.columns
+        if normalized_volume:
+            volume_shares = _snapshot_number(row.get("volume2"), "volume2", code)
+            amount_yuan = _snapshot_number(row.get("amount"), "amount", code)
+        else:
+            volume_shares = _snapshot_number(row.get("vol"), "vol", code) * 100
+            amount_yuan = _snapshot_number(row.get("amount"), "amount", code) * 1000
+        if any(numbers[field_name] < 0 for field_name in ("open", "high", "low", "close", "pre_close")) or volume_shares < 0 or amount_yuan < 0:
             raise RuntimeError(f"Tushare daily snapshot has negative price or trade value for {code}")
         if numbers["low"] > numbers["high"]:
             raise RuntimeError(f"Tushare daily snapshot has low > high for {code}")
@@ -1472,9 +1482,8 @@ def _stock_daily_snapshot_items_from_frame(frame: pd.DataFrame, trade_date: str)
             pre_close=numbers["pre_close"],
             change=numbers["change"],
             pct_chg=numbers["pct_chg"],
-            # Tushare daily reports vol in lots and amount in thousand yuan.
-            volume=numbers["vol"] * 100,
-            amount=numbers["amount"] * 1000,
+            volume=volume_shares,
+            amount=amount_yuan,
             adjust="none",
             # daily has neither suspension nor ST flags/names; never infer them.
             is_suspended=False,
@@ -1502,7 +1511,12 @@ def _fetch_stock_daily_snapshot_frame(trade_date: str) -> pd.DataFrame:
         return pd.DataFrame()
     if not isinstance(frame, pd.DataFrame):
         raise RuntimeError("Tushare daily snapshot response is not a DataFrame")
-    return frame
+    if "vol" not in frame.columns or "amount" not in frame.columns:
+        return frame
+    normalized = frame.copy()
+    normalized["volume2"] = pd.to_numeric(normalized["vol"], errors="coerce") * 100
+    normalized["amount"] = pd.to_numeric(normalized["amount"], errors="coerce") * 1000
+    return normalized.drop(columns=["vol"])
 
 
 def _frame_to_stock_quotes(df: pd.DataFrame, freq: str) -> list[StockQuoteItem]:
