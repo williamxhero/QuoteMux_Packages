@@ -17,6 +17,7 @@ from platform_models import (
     StockDailyValuationItem,
     StockMoneyFlowItem,
     StockMoneyFlowSourceNativeItem,
+    StockDividendSourceNativeItem,
     StockQuoteItem,
     StockTransactionItem,
 )
@@ -63,6 +64,23 @@ def _candidate_file() -> Path:
     if not path.is_file():
         raise HistoricalCandidateUnavailable(f"candidate rows file is unavailable: {path}")
     return path
+
+
+def _dividend_candidate_file() -> Path:
+    raw = os.getenv("QUOTEMUX_HISTORICAL_DIVIDEND_CANDIDATE_ROOT", "").strip()
+    if not raw:
+        raise HistoricalCandidateUnavailable(
+            "historical dividend candidate provider requires QUOTEMUX_HISTORICAL_DIVIDEND_CANDIDATE_ROOT"
+        )
+    root = Path(raw).expanduser()
+    if not root.is_absolute():
+        raise HistoricalCandidateUnavailable("QUOTEMUX_HISTORICAL_DIVIDEND_CANDIDATE_ROOT must be absolute")
+    if root.is_file():
+        return root
+    candidates = sorted(root.glob("observations-*.json"))
+    if not candidates:
+        raise HistoricalCandidateUnavailable(f"dividend candidate aggregate is unavailable: {root}")
+    return candidates[-1]
 
 
 def _daily_candidate_file() -> Path:
@@ -590,6 +608,49 @@ def get_stock_money_flow_source_native_snapshot(
             )
         )
     return result
+
+
+def get_stock_dividend_source_native_snapshot(
+    trade_date: str, view: str = "main"
+) -> list[StockDividendSourceNativeItem]:
+    """Return source-specific dividend candidates from the latest aggregate."""
+    del view
+    path = _dividend_candidate_file()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable("dividend candidate aggregate is invalid") from exc
+    if not isinstance(payload, list):
+        raise HistoricalCandidateUnavailable("dividend candidate aggregate must be an array")
+    sources = (
+        ("eastmoney", "eastmoney_candidate_value", "eastmoney_candidate_status"),
+        ("sina_html", "sina_html_candidate_value", "sina_html_candidate_status"),
+        ("yahoo_chart", "yahoo_chart_candidate_value", "yahoo_chart_candidate_status"),
+    )
+    result: list[StockDividendSourceNativeItem] = []
+    for row in payload:
+        if not isinstance(row, dict):
+            raise HistoricalCandidateUnavailable("dividend candidate row is not an object")
+        market, code = str(row.get("market", "")).upper(), str(row.get("code", ""))
+        if not _in_scope(market, code) or row.get("trade_date") != trade_date:
+            raise HistoricalCandidateUnavailable(f"dividend candidate row is outside SH/SZ scope: {market}.{code}")
+        if row.get("formal_admission") is not False or row.get("production_write") is not False:
+            raise HistoricalCandidateUnavailable("dividend candidate aggregate must remain non-formal and production-free")
+        for source, value_field, status_field in sources:
+            value = row.get(value_field)
+            if value is not None and not _finite_number(value):
+                raise HistoricalCandidateUnavailable(f"invalid dividend candidate value: {code}.{value_field}")
+            result.append(
+                StockDividendSourceNativeItem(
+                    code=code,
+                    trade_date=trade_date,
+                    source=source,
+                    candidate_field=value_field,
+                    candidate_value=float(value) if value is not None else None,
+                    status=str(row.get(status_field) or "missing"),
+                )
+            )
+    return sorted(result, key=lambda item: (item.code, item.source))
 
 
 def get_index_quotes(
