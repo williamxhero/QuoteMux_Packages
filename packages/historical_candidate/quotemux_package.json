@@ -6,6 +6,27 @@
   "description": "读取显式配置的历史候选归档，供开发和回测诊断使用。不是正式来源。",
   "capabilities": [
     {
+      "capability_id": "stocks.quotes.intraday",
+      "support_level": "partial",
+      "handler_name": "get_stock_quotes",
+      "mergeable": false,
+      "notes": "显式配置的 Sina 15 分钟候选归档，仅供离线开发和回测；频率固定为 15m，不满足 1m 合同。"
+    },
+    {
+      "capability_id": "stocks.trades.transactions",
+      "support_level": "partial",
+      "handler_name": "get_stock_transactions",
+      "mergeable": false,
+      "notes": "读取显式 TDX 逐笔候选归档，保留原始 buyorsell；不分类、不派生资金流、不加入默认 source order。"
+    },
+    {
+      "capability_id": "stocks.quotes.daily",
+      "support_level": "partial",
+      "handler_name": "get_stock_quotes",
+      "mergeable": false,
+      "notes": "显式配置的 TDX 沪深普通 A 股日线候选归档，仅供离线开发和回测；不加入默认 source order，formal_admission=false。"
+    },
+    {
       "capability_id": "stocks.factors.adj",
       "support_level": "partial",
       "handler_name": "get_adj_factors",
@@ -53,6 +74,8 @@
   "secret_fields": [],
   "supports_multi_instance": true,
   "handler_targets": {
+    "get_stock_transactions": "quotemux_packages.historical_candidate.source:get_stock_transactions",
+    "get_stock_quotes": "quotemux_packages.historical_candidate.source:get_stock_quotes",
     "get_adj_factors": "quotemux_packages.historical_candidate.source:get_adj_factors",
     "get_index_quotes": "quotemux_packages.historical_candidate.source:get_index_quotes",
     "get_stock_money_flow_snapshot": "quotemux_packages.historical_candidate.source:get_stock_money_flow_snapshot",

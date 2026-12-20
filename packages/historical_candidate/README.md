@@ -12,10 +12,24 @@
 
 provider 也支持显式配置的沪深 300 指数候选归档。将
 `QUOTEMUX_HISTORICAL_INDEX_CANDIDATE_ROOT` 指向 `rows.json`、指数归档目录，
-或包含 `indexes/000300-akshare-2016-2021/` 的候选根目录，即可读取指数自身的
-日线。该 handler 只支持 `000300` 和 `1d`，不采集成分股，manifest 中保持
+或包含 `indexes/000300-akshare-2016-2026/` 的候选根目录即可读取最新指数归档。
+旧版 `indexes/000300-akshare-2016-2021/` 仍兼容。该 handler 只支持 `000300` 和 `1d`，不采集成分股，manifest 中保持
 `formal_admission=false` 与 `production_write=false`。
 
 复权因子候选使用 `QUOTEMUX_HISTORICAL_ADJ_FACTOR_ROOT` 显式指定包含
 `rows.json` 和 `manifest.json` 的聚合目录。handler 会校验 rows SHA-256、沪深
 普通 A 股代码、日期唯一键和非正式准入标记，只返回归档中的候选因子。
+
+TDX 日线候选使用 `QUOTEMUX_HISTORICAL_DAILY_CANDIDATE_ROOT` 显式指定包含
+`rows.json` 和 `manifest.json` 的目录。`get_stock_quotes` 只支持精确交易日的
+`1d` 未复权请求，校验原始 rows SHA、交易日、唯一键、OHLC 边界和沪深普通 A
+股范围。它只服务离线开发和回测，不加入默认 source order，也不写正式事实。
+
+逐笔候选使用 `QUOTEMUX_HISTORICAL_TRANSACTION_ROOT` 显式指定扁平
+`rows.json` 和 `manifest.json`。`get_stock_transactions` 支持按证券、交易日和
+分页读取原始 `trade_time`、`sequence`、`price`、`volume_lots` 与 `buyorsell`，
+并校验 SHA-256、日期、唯一序号、字段类型和沪深普通 A 股范围。`buyorsell` 保持
+源值，调用者需自行决定研究口径。当前已有的 TDX 采集归档是嵌套的按证券记录，
+需先转换成该 handler 的扁平 contract，不能直接当作扁平 rows 读取。
+
+Sina 15 分钟候选使用 `QUOTEMUX_HISTORICAL_INTRADAY_CANDIDATE_ROOT` 显式指定包含 `rows.json` 和 `manifest.json` 的归档。`get_stock_quotes(..., freq="15m", ...)` 会校验来源哈希、目标日期、OHLCV、沪深普通 A 股范围和非正式准入标记。它只读取 15 分钟数据，不宣称提供 1 分钟数据，也不加入默认 source order。

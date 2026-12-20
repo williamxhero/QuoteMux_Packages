@@ -3,21 +3,42 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from pathlib import Path
 from typing import Any
 
-from platform_models import AdjFactorItem, IndexQuoteItem, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockMoneyFlowItem
+from platform_models import (
+    AdjFactorItem,
+    IndexQuoteItem,
+    StockDailyBasicItem,
+    StockDailyMarketValueItem,
+    StockDailyValuationItem,
+    StockMoneyFlowItem,
+    StockQuoteItem,
+    StockTransactionItem,
+)
 
 _SH = ("600", "601", "603", "605", "688")
 _SZ = ("000", "001", "002", "003", "300", "301", "302")
 _CODE = re.compile(r"^[0-9]{6}$")
-_INDEX_CANDIDATE_DIR = "000300-akshare-2016-2021"
+_INDEX_CANDIDATE_DIRS = (
+    "000300-akshare-2016-2026",
+    "000300-akshare-2016-2021",
+)
 
 
 class HistoricalCandidateUnavailable(RuntimeError):
     """The explicitly configured candidate archive is unavailable or invalid."""
+
+
+def _finite_nonnegative(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)) and float(value) >= 0
+
+
+def _finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
 def _in_scope(market: str, code: str) -> bool:
@@ -43,6 +64,139 @@ def _candidate_file() -> Path:
     return path
 
 
+def _daily_candidate_file() -> Path:
+    raw = os.getenv("QUOTEMUX_HISTORICAL_DAILY_CANDIDATE_ROOT", "").strip()
+    if not raw:
+        raise HistoricalCandidateUnavailable(
+            "historical daily candidate provider requires QUOTEMUX_HISTORICAL_DAILY_CANDIDATE_ROOT"
+        )
+    root = Path(raw).expanduser()
+    if not root.is_absolute():
+        raise HistoricalCandidateUnavailable("QUOTEMUX_HISTORICAL_DAILY_CANDIDATE_ROOT must be absolute")
+    path = root if root.is_file() else root / "rows.json"
+    if not path.is_file():
+        raise HistoricalCandidateUnavailable(f"daily candidate rows file is unavailable: {path}")
+    return path
+
+
+def _intraday_candidate_file() -> Path:
+    raw = os.getenv("QUOTEMUX_HISTORICAL_INTRADAY_CANDIDATE_ROOT", "").strip()
+    if not raw:
+        raise HistoricalCandidateUnavailable(
+            "historical intraday candidate provider requires QUOTEMUX_HISTORICAL_INTRADAY_CANDIDATE_ROOT"
+        )
+    root = Path(raw).expanduser()
+    if not root.is_absolute():
+        raise HistoricalCandidateUnavailable("historical intraday candidate root must be absolute")
+    path = root if root.is_file() else root / "rows.json"
+    if not path.is_file():
+        raise HistoricalCandidateUnavailable(f"intraday candidate rows file is unavailable: {path}")
+    return path
+
+
+def _load_intraday_rows(path: Path, trade_date: str, freq: str) -> list[dict[str, Any]]:
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    manifest_path = path.with_name("manifest.json")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable("intraday candidate manifest is invalid") from exc
+    if not isinstance(manifest, dict) or manifest.get("formal_admission") is not False or manifest.get("production_write") is not False:
+        raise HistoricalCandidateUnavailable("intraday candidate manifest must remain non-formal and production-free")
+    if manifest.get("frequency") != freq:
+        raise HistoricalCandidateUnavailable(f"intraday candidate frequency is not {freq!r}")
+    expected_digest = manifest.get("rows_sha256")
+    if not isinstance(expected_digest, str) or expected_digest != digest:
+        raise HistoricalCandidateUnavailable(f"intraday candidate rows SHA-256 disagrees expected={expected_digest} actual={digest}")
+    normalized_date = _iso_date(trade_date)
+    if _iso_date(manifest.get("target_trade_date")) != normalized_date:
+        return []
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable(f"intraday candidate rows JSON is invalid sha256={digest}") from exc
+    if not isinstance(payload, list):
+        raise HistoricalCandidateUnavailable(f"intraday candidate rows must be an array sha256={digest}")
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for raw in payload:
+        if not isinstance(raw, dict):
+            raise HistoricalCandidateUnavailable(f"intraday candidate row is not an object sha256={digest}")
+        market, code = str(raw.get("market", "")).upper(), str(raw.get("code", ""))
+        row_date, row_freq = _iso_date(raw.get("trade_date")), str(raw.get("freq", ""))
+        trade_time = str(raw.get("trade_time", ""))
+        if market not in {"SHSE", "SZSE"} or not _CODE.fullmatch(code) or not _in_scope(market, code):
+            raise HistoricalCandidateUnavailable(f"intraday candidate row is outside SH/SZ scope: {market}.{code}")
+        if row_date != normalized_date or row_freq != freq or not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", trade_time):
+            raise HistoricalCandidateUnavailable(f"intraday candidate row has invalid date/time/frequency: {code}.{trade_time}")
+        key = (market, code, trade_time)
+        if key in seen:
+            raise HistoricalCandidateUnavailable(f"duplicate intraday candidate key {key} sha256={digest}")
+        seen.add(key)
+        for field in ("open", "high", "low", "close", "volume", "amount"):
+            if not _finite_nonnegative(raw.get(field)):
+                raise HistoricalCandidateUnavailable(f"intraday candidate row has invalid {field}: {key}")
+        rows.append(raw)
+    return sorted(rows, key=lambda row: (row["code"], row["trade_time"]))
+
+
+def _load_daily_rows(path: Path, trade_date: str) -> list[dict[str, Any]]:
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    manifest_path = path.with_name("manifest.json")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable("daily candidate manifest is invalid") from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("formal_admission") is not False
+        or manifest.get("production_write") is not False
+    ):
+        raise HistoricalCandidateUnavailable("daily candidate manifest must remain non-formal and production-free")
+    expected_digest = manifest.get("rows_sha256")
+    if not isinstance(expected_digest, str) or expected_digest != digest:
+        raise HistoricalCandidateUnavailable(
+            f"daily candidate rows SHA-256 disagrees expected={expected_digest} actual={digest}"
+        )
+    normalized_date = _iso_date(trade_date)
+    if str(manifest.get("target_trade_date", "")).replace("-", "") != normalized_date.replace("-", ""):
+        return []
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable(f"daily candidate rows JSON is invalid sha256={digest}") from exc
+    if not isinstance(payload, list):
+        raise HistoricalCandidateUnavailable(f"daily candidate rows must be an array sha256={digest}")
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for raw in payload:
+        if not isinstance(raw, dict):
+            raise HistoricalCandidateUnavailable(f"daily candidate row is not an object sha256={digest}")
+        market, code = str(raw.get("market", "")).upper(), str(raw.get("code", ""))
+        market = {"SH": "SHSE", "SZ": "SZSE"}.get(market, market)
+        row_date = _iso_date(raw.get("trade_date"))
+        if row_date != normalized_date or not _in_scope(market, code):
+            raise HistoricalCandidateUnavailable(f"daily candidate row is outside the requested scope: {market}.{code}")
+        key = (market, code, row_date)
+        if key in seen:
+            raise HistoricalCandidateUnavailable(f"duplicate daily candidate key {key} sha256={digest}")
+        seen.add(key)
+        for field in ("open", "high", "low", "close", "pre_close", "volume", "amount"):
+            value = raw.get(field)
+            if not _finite_nonnegative(value):
+                raise HistoricalCandidateUnavailable(f"daily candidate row has invalid {field}: {key}")
+            if field in {"open", "high", "low", "close", "pre_close"} and float(value) <= 0:
+                raise HistoricalCandidateUnavailable(f"daily candidate row has non-positive {field}: {key}")
+        if float(raw["high"]) < max(float(raw["open"]), float(raw["low"]), float(raw["close"])):
+            raise HistoricalCandidateUnavailable(f"daily candidate row high is below OHLC: {key}")
+        if float(raw["low"]) > min(float(raw["open"]), float(raw["high"]), float(raw["close"])):
+            raise HistoricalCandidateUnavailable(f"daily candidate row low is above OHLC: {key}")
+        rows.append(raw)
+    return rows
+
+
 def _index_candidate_file() -> Path:
     """Resolve the explicit index archive without changing formal source order."""
     raw = os.getenv("QUOTEMUX_HISTORICAL_INDEX_CANDIDATE_ROOT", "").strip()
@@ -55,11 +209,14 @@ def _index_candidate_file() -> Path:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable("historical index candidate root must be absolute")
-    candidates = [
-        root if root.is_file() else root / "rows.json",
-        root / "indexes" / _INDEX_CANDIDATE_DIR / "rows.json",
-        root / _INDEX_CANDIDATE_DIR / "rows.json",
-    ]
+    candidates = [root if root.is_file() else root / "rows.json"]
+    for candidate_dir in _INDEX_CANDIDATE_DIRS:
+        candidates.extend(
+            (
+                root / "indexes" / candidate_dir / "rows.json",
+                root / candidate_dir / "rows.json",
+            )
+        )
     for path in candidates:
         if path.is_file():
             return path
@@ -79,7 +236,11 @@ def _load_index_rows(path: Path) -> list[dict[str, Any]]:
         raise HistoricalCandidateUnavailable(
             f"index candidate rows SHA-256 disagrees expected={expected_digest} actual={digest}"
         )
-    if manifest.get("index_code") != "000300" or manifest.get("formal_admission") is not False:
+    if (
+        manifest.get("index_code") != "000300"
+        or manifest.get("formal_admission") is not False
+        or manifest.get("production_write") is not False
+    ):
         raise HistoricalCandidateUnavailable("index candidate manifest is outside the explicit 000300 candidate contract")
     try:
         payload = json.loads(data.decode("utf-8"))
@@ -94,9 +255,41 @@ def _load_index_rows(path: Path) -> list[dict[str, Any]]:
             raise HistoricalCandidateUnavailable(f"index candidate row is not an object sha256={digest}")
         index_code = str(raw.get("index_code", ""))
         trade_time = str(raw.get("trade_time", ""))[:10]
-        if index_code != "000300" or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", trade_time) or raw.get("freq") != "1d":
-            continue
+        if index_code != "000300":
+            raise HistoricalCandidateUnavailable(
+                f"index candidate row has unexpected index_code {index_code!r}"
+            )
+        if raw.get("freq") != "1d":
+            raise HistoricalCandidateUnavailable(
+                f"index candidate row has unexpected frequency {raw.get('freq')!r}"
+            )
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", trade_time):
+            raise HistoricalCandidateUnavailable(
+                f"index candidate row has invalid trade_time {trade_time!r}"
+            )
         key = (index_code, trade_time, "1d")
+        for field in ("open", "high", "low", "close", "pre_close", "volume", "amount"):
+            value = raw.get(field)
+            if value is not None and not _finite_nonnegative(value):
+                raise HistoricalCandidateUnavailable(
+                    f"index candidate row has invalid {field}: {key}"
+                )
+        for field in ("change", "pct_chg"):
+            value = raw.get(field)
+            if value is not None and not _finite_number(value):
+                raise HistoricalCandidateUnavailable(
+                    f"index candidate row has invalid {field}: {key}"
+                )
+        ohlc = [raw.get(field) for field in ("open", "high", "low", "close")]
+        if all(value is not None for value in ohlc):
+            if float(raw["high"]) < max(float(value) for value in ohlc):
+                raise HistoricalCandidateUnavailable(
+                    f"index candidate row high is below OHLC: {(index_code, trade_time, '1d')}"
+                )
+            if float(raw["low"]) > min(float(value) for value in ohlc):
+                raise HistoricalCandidateUnavailable(
+                    f"index candidate row low is above OHLC: {(index_code, trade_time, '1d')}"
+                )
         if key in seen:
             raise HistoricalCandidateUnavailable(f"duplicate index candidate key {key} sha256={digest}")
         seen.add(key)
@@ -144,6 +337,83 @@ def _adj_factor_candidate_file() -> Path:
     raise HistoricalCandidateUnavailable(f"adjustment-factor candidate rows file is unavailable: {candidates[0]}")
 
 
+def _transaction_candidate_file() -> Path:
+    raw = os.getenv("QUOTEMUX_HISTORICAL_TRANSACTION_ROOT", "").strip()
+    if not raw:
+        raise HistoricalCandidateUnavailable(
+            "historical transaction candidate provider requires QUOTEMUX_HISTORICAL_TRANSACTION_ROOT"
+        )
+    root = Path(raw).expanduser()
+    if not root.is_absolute():
+        raise HistoricalCandidateUnavailable("historical transaction candidate root must be absolute")
+    path = root if root.is_file() else root / "rows.json"
+    if not path.is_file():
+        raise HistoricalCandidateUnavailable(f"transaction candidate rows file is unavailable: {path}")
+    return path
+
+
+def _load_transaction_rows(path: Path, trade_date: str) -> list[dict[str, Any]]:
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    manifest_path = path.with_name("manifest.json")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable("transaction candidate manifest is invalid") from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("formal_admission") is not False
+        or manifest.get("production_write") is not False
+    ):
+        raise HistoricalCandidateUnavailable("transaction candidate manifest must remain non-formal and production-free")
+    expected_digest = manifest.get("rows_sha256")
+    if not isinstance(expected_digest, str) or expected_digest != digest:
+        raise HistoricalCandidateUnavailable(
+            f"transaction candidate rows SHA-256 disagrees expected={expected_digest} actual={digest}"
+        )
+    manifest_date = _iso_date(manifest.get("trade_date"))
+    if manifest_date != trade_date:
+        return []
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable(f"transaction candidate rows JSON is invalid sha256={digest}") from exc
+    if not isinstance(payload, list):
+        raise HistoricalCandidateUnavailable(f"transaction candidate rows must be an array sha256={digest}")
+
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, int]] = set()
+    for raw in payload:
+        if not isinstance(raw, dict):
+            raise HistoricalCandidateUnavailable(f"transaction candidate row is not an object sha256={digest}")
+        market = str(raw.get("market", "")).upper()
+        code = str(raw.get("code", ""))
+        row_date = _iso_date(raw.get("trade_date"))
+        trade_time = str(raw.get("trade_time", ""))
+        sequence = raw.get("sequence")
+        price = raw.get("price")
+        volume_lots = raw.get("volume_lots")
+        buyorsell = raw.get("buyorsell")
+        if market not in {"SHSE", "SZSE"} or not _CODE.fullmatch(code) or not _in_scope(market, code):
+            raise HistoricalCandidateUnavailable(f"transaction candidate row is outside SH/SZ scope: {market}.{code}")
+        if row_date != trade_date or not re.fullmatch(r"\d{2}:\d{2}(?::\d{2})?", trade_time):
+            raise HistoricalCandidateUnavailable(f"transaction candidate row has invalid date/time: {code}.{row_date} {trade_time}")
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+            raise HistoricalCandidateUnavailable(f"transaction candidate row has invalid sequence: {code}.{sequence!r}")
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or not _finite_nonnegative(price):
+            raise HistoricalCandidateUnavailable(f"transaction candidate row has invalid price: {code}.{price!r}")
+        if isinstance(volume_lots, bool) or not isinstance(volume_lots, int) or volume_lots < 0:
+            raise HistoricalCandidateUnavailable(f"transaction candidate row has invalid volume_lots: {code}.{volume_lots!r}")
+        if buyorsell is not None and (isinstance(buyorsell, bool) or not isinstance(buyorsell, int)):
+            raise HistoricalCandidateUnavailable(f"transaction candidate row has invalid buyorsell: {code}.{buyorsell!r}")
+        key = (market, code, row_date, sequence)
+        if key in seen:
+            raise HistoricalCandidateUnavailable(f"duplicate transaction candidate key {key} sha256={digest}")
+        seen.add(key)
+        rows.append({**raw, "market": market, "code": code, "trade_date": row_date})
+    return sorted(rows, key=lambda row: (row["code"], row["sequence"]))
+
+
 def _load_adj_factor_rows(path: Path) -> list[dict[str, Any]]:
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
@@ -157,7 +427,11 @@ def _load_adj_factor_rows(path: Path) -> list[dict[str, Any]]:
         raise HistoricalCandidateUnavailable(
             f"adjustment-factor rows SHA-256 disagrees expected={expected_digest} actual={digest}"
         )
-    if not isinstance(manifest, dict) or manifest.get("formal_admission") is not False:
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("formal_admission") is not False
+        or manifest.get("production_write") is not False
+    ):
         raise HistoricalCandidateUnavailable("adjustment-factor candidate manifest must remain non-formal")
     try:
         payload = json.loads(data.decode("utf-8"))
@@ -192,7 +466,13 @@ def _load_rows(path: Path, trade_date: str) -> list[dict[str, Any]]:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise HistoricalCandidateUnavailable("candidate manifest is invalid") from exc
-        expected_digest = manifest.get("rows_sha256") if isinstance(manifest, dict) else None
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("formal_admission") is not False
+            or manifest.get("production_write") is not False
+        ):
+            raise HistoricalCandidateUnavailable("candidate manifest must remain non-formal and production-free")
+        expected_digest = manifest.get("rows_sha256")
         if isinstance(expected_digest, str) and expected_digest != digest:
             raise HistoricalCandidateUnavailable(
                 f"candidate rows SHA-256 disagrees expected={expected_digest} actual={digest}"
@@ -366,4 +646,128 @@ def get_stock_daily_market_value(code: str, codes: str, trade_date: str, start_d
                                   total_mv=row.get("total_mv"), float_mv=row.get("float_mv"),
                                   free_mv=row.get("free_mv"))
         for row in _indicator_rows(code, codes, trade_date, start_date, end_date)
+    ]
+
+
+def get_stock_transactions(code: str, trade_date: str, start: int = 0, count: int = 800) -> list[StockTransactionItem]:
+    """Read source-native TDX transaction candidates without classifying direction."""
+    raw_code = str(code).strip().upper()
+    if "." in raw_code:
+        prefix, raw_code = raw_code.split(".", 1)
+        if raw_code in {"SHSE", "SH", "SZSE", "SZ"} and _CODE.fullmatch(prefix):
+            raw_code, prefix = prefix, raw_code
+        if prefix in {"SHSE", "SH"}:
+            expected_market = "SHSE"
+        elif prefix in {"SZSE", "SZ"}:
+            expected_market = "SZSE"
+        else:
+            return []
+    else:
+        expected_market = "SHSE" if raw_code.startswith(_SH) else "SZSE" if raw_code.startswith(_SZ) else ""
+    if not _CODE.fullmatch(raw_code) or not expected_market or not _in_scope(expected_market, raw_code):
+        return []
+    actual_date = _iso_date(trade_date)
+    if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+        raise HistoricalCandidateUnavailable("transaction candidate start must be a non-negative integer")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > 1000:
+        raise HistoricalCandidateUnavailable("transaction candidate count must be between 1 and 1000")
+    rows = [
+        row for row in _load_transaction_rows(_transaction_candidate_file(), actual_date)
+        if row["code"] == raw_code and row["market"] == expected_market
+    ]
+    selected = rows[start : start + count]
+    return [
+        StockTransactionItem(
+            code=raw_code,
+            trade_date=actual_date,
+            trade_time=str(row["trade_time"]),
+            sequence=int(row["sequence"]),
+            price=float(row["price"]) if row.get("price") is not None else None,
+            volume_lots=int(row["volume_lots"]) if row.get("volume_lots") is not None else None,
+            buyorsell=int(row["buyorsell"]) if row.get("buyorsell") is not None else None,
+            source=str(row.get("source") or "mootdx/tdxpy"),
+        )
+        for row in selected
+    ]
+
+
+def get_stock_quotes(
+    codes: list[str],
+    freq: str,
+    trade_date: str,
+    start_date: str,
+    end_date: str,
+    start_time: str,
+    end_time: str,
+    count: int | None,
+    adjust: str,
+) -> list[StockQuoteItem]:
+    """Read one exact-date TDX daily candidate archive for offline backtests."""
+    del start_time, end_time
+    if freq == "15m":
+        if adjust not in {"", "none"}:
+            raise HistoricalCandidateUnavailable("historical intraday candidate supports unadjusted quotes only")
+        if not codes:
+            return []
+        requested_date = _iso_date(trade_date or start_date or end_date)
+        if not requested_date:
+            return []
+        wanted = _requested_codes("", ",".join(codes))
+        rows = _load_intraday_rows(_intraday_candidate_file(), requested_date, "15m")
+        selected = [row for row in rows if wanted is None or row["code"] in wanted]
+        if count is not None:
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise HistoricalCandidateUnavailable("historical intraday candidate count must be a non-negative integer")
+            selected = selected[:count]
+        return [
+            StockQuoteItem(
+                code=str(row["code"]), trade_time=str(row["trade_time"]), freq="15m",
+                open=float(row["open"]), high=float(row["high"]), low=float(row["low"]),
+                close=float(row["close"]), volume=float(row["volume"]), amount=float(row["amount"]),
+                adjust="none", is_suspended=False,
+            )
+            for row in selected
+        ]
+    if freq != "1d":
+        return []
+    if adjust not in {"", "none"}:
+        raise HistoricalCandidateUnavailable("historical daily candidate supports unadjusted quotes only")
+    if not codes:
+        return []
+    requested_date = _iso_date(trade_date or start_date or end_date)
+    if not requested_date:
+        return []
+    if trade_date and start_date and _iso_date(start_date) != requested_date:
+        raise HistoricalCandidateUnavailable("historical daily candidate accepts one exact trade date only")
+    if trade_date and end_date and _iso_date(end_date) != requested_date:
+        raise HistoricalCandidateUnavailable("historical daily candidate accepts one exact trade date only")
+    if start_date and end_date and _iso_date(start_date) != _iso_date(end_date):
+        return []
+    if count is not None and (isinstance(count, bool) or not isinstance(count, int) or count < 0):
+        raise HistoricalCandidateUnavailable("historical daily candidate count must be a non-negative integer")
+    wanted = _requested_codes("", ",".join(codes))
+    rows = _load_daily_rows(_daily_candidate_file(), requested_date)
+    selected = [row for row in rows if wanted is None or row["code"] in wanted]
+    selected.sort(key=lambda row: str(row["code"]))
+    if count is not None:
+        selected = selected[:count]
+    return [
+        StockQuoteItem(
+            code=str(row["code"]),
+            trade_time=requested_date,
+            freq="1d",
+            open=float(row["open"]),
+            high=float(row["high"]),
+            low=float(row["low"]),
+            close=float(row["close"]),
+            pre_close=float(row["pre_close"]),
+            change=round(float(row["close"]) - float(row["pre_close"]), 4),
+            pct_chg=round((float(row["close"]) - float(row["pre_close"])) / float(row["pre_close"]) * 100, 4),
+            volume=float(row["volume"]),
+            amount=float(row["amount"]),
+            adjust="none",
+            is_suspended=False,
+            is_st=bool(str(row.get("name", "")).strip().upper().startswith(("ST", "*ST", "S*ST"))),
+        )
+        for row in selected
     ]
