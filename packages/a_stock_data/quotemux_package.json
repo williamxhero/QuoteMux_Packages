@@ -10,14 +10,14 @@
       "support_level": "native",
       "handler_name": "get_stock_quotes",
       "mergeable": true,
-      "notes": "Exact-date SSE/SZSE/BSE TDX post-close package; volume is shares and amount is yuan."
+      "notes": "Exact-date SSE/SZSE TDX post-close package for ordinary A shares; volume is shares and amount is yuan."
     },
     {
       "capability_id": "stocks.quotes.daily_snapshot",
       "support_level": "native",
       "handler_name": "get_stock_daily_snapshot_full",
       "mergeable": true,
-      "notes": "Exact-date full-market SSE/SZSE/BSE TDX unadjusted post-close package; volume is shares and amount is yuan."
+      "notes": "Exact-date full-market SSE/SZSE TDX unadjusted post-close package for ordinary A shares; volume is shares and amount is yuan."
     },
     {
       "capability_id": "stocks.indicators.price_band_snapshot",

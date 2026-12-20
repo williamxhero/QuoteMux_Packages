@@ -28,6 +28,10 @@ TDX_MIN_STOCK_ROWS = {"sh": 1800, "sz": 2400, "bj": 150}
 # Backward-compatible test/config name retained after clarifying the contract.
 TDX_MIN_PRICED = TDX_MIN_STOCK_ROWS
 _MARKETS = ("sh", "sz", "bj")
+_PUBLIC_A_SHARE_PREFIXES = {
+    "sh": ("600", "601", "603", "605", "688"),
+    "sz": ("000", "001", "002", "003", "300", "301", "302"),
+}
 
 
 def normalize_stock_code(value: object) -> str:
@@ -68,6 +72,13 @@ def _market_for_code(code: str) -> str | None:
 
 def _stock_market(market: str, code: str) -> bool:
     return _market_for_code(code) == market
+
+
+def _is_public_a_share(market: object, code: object) -> bool:
+    """Return whether a row is an ordinary Shanghai or Shenzhen A share."""
+    market_text = str(market).strip().lower()
+    code_text = str(code).strip()
+    return code_text.startswith(_PUBLIC_A_SHARE_PREFIXES.get(market_text, ()))
 
 
 def _normalize_date(value: str | date | datetime) -> str:
@@ -246,6 +257,7 @@ def get_stock_daily_no_trade_placeholders(trade_date: str) -> dict[str, Any]:
     url, content = _cached_package(ymd)
     rows: list[dict[str, Any]] = []
     _parse_package(content, ymd, no_trade=rows)
+    rows = [row for row in rows if _is_public_a_share(row.get("market"), row.get("code"))]
     return {"source_url": url, "archive_sha256": hashlib.sha256(content).hexdigest(), "rows": rows}
 
 
@@ -257,7 +269,7 @@ def _to_items(rows: list[dict[str, Any]], adjust: str = "none") -> list[StockQuo
         pct_chg=round((row["close"] - row["pre_close"]) / row["pre_close"] * 100, 4) if row["pre_close"] else None,
         volume=float(row["volume"]), amount=float(row["amount"]), adjust=adjust,
         is_suspended=False, is_st=bool(re.match(r"^(?:\*?ST|S\*ST)", str(row["name"]).strip(), re.IGNORECASE)),
-    ) for row in rows if not _is_index_row(row)]
+    ) for row in rows if not _is_index_row(row) and _is_public_a_share(row.get("market"), row.get("code"))]
 
 
 def get_stock_quotes(
@@ -284,7 +296,12 @@ def get_stock_quotes(
         if start != end:
             raise ValueError("a_stock_data accepts one exact trade date only")
         dates = [start]
-    wanted = {normalize_stock_code(code) for code in codes}
+    wanted = set()
+    for code in codes:
+        normalized = normalize_stock_code(code)
+        if not _is_public_a_share(_market_for_code(normalized), normalized):
+            raise ValueError(f"a_stock_data only supports ordinary Shanghai/Shenzhen A shares: {code!r}")
+        wanted.add(normalized)
     items: list[StockQuoteItem] = []
     for day in dates:
         ymd = day.replace("-", "")

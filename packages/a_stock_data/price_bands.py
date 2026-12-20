@@ -11,7 +11,7 @@ from struct import unpack_from
 from typing import Literal, TypedDict
 from zipfile import ZipFile
 
-from .source import _cached_package, _market_records, _normalize_date, _stock_market, normalize_stock_code
+from .source import _cached_package, _is_public_a_share, _market_records, _normalize_date, normalize_stock_code
 
 
 _NO_LIMIT = {
@@ -71,8 +71,8 @@ def _requested_markets(markets_by_code: Mapping[str, str]) -> dict[str, set[str]
     requested: dict[str, set[str]] = {}
     for raw_code, market in markets_by_code.items():
         code = normalize_stock_code(raw_code)
-        if market not in _NO_LIMIT or not _stock_market(market, code):
-            raise ValueError(f"Invalid TDX stock and market: {raw_code} {market}")
+        if market not in {"sh", "sz"} or not _is_public_a_share(market, code):
+            raise ValueError(f"a_stock_data price bands only support ordinary Shanghai/Shenzhen A shares: {raw_code} {market}")
         codes = requested.setdefault(market, set())
         if code in codes:
             raise ValueError(f"Duplicate TDX stock after normalization: {market}:{code}")
