@@ -25,6 +25,13 @@
       "handler_name": "get_stock_price_band_snapshot",
       "mergeable": false,
       "notes": "Exact-date post-close price bands for a supplied A-share membership. Recognized no-limit records return null prices with explicit no_limit status."
+    },
+    {
+      "capability_id": "stocks.quotes.daily_no_trade",
+      "support_level": "native",
+      "handler_name": "get_stock_daily_no_trade",
+      "mergeable": false,
+      "notes": "Exact-date explicit zero-trade observations for ordinary Shanghai/Shenzhen A shares. OHLC fields are unavailable and are not fabricated."
     }
   ],
   "capability_tags": ["provider", "http", "binary-parser", "tdx"],
@@ -34,7 +41,8 @@
   "handler_targets": {
     "get_stock_quotes": "quotemux_packages.a_stock_data.source:get_stock_quotes",
     "get_stock_daily_snapshot_full": "quotemux_packages.a_stock_data.source:get_stock_daily_snapshot_full",
-    "get_stock_price_band_snapshot": "quotemux_packages.a_stock_data.price_bands:get_stock_price_band_snapshot"
+    "get_stock_price_band_snapshot": "quotemux_packages.a_stock_data.price_bands:get_stock_price_band_snapshot",
+    "get_stock_daily_no_trade": "quotemux_packages.a_stock_data.source:get_stock_daily_no_trade"
   },
   "origin": "builtin",
   "package_root": ""

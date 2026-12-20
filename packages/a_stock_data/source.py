@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import math
 import os
 import re
@@ -10,14 +11,15 @@ import tempfile
 import urllib.error
 import urllib.request
 import zipfile
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator
+from urllib.parse import urlsplit
 
 import zlib
 
-from platform_models import StockQuoteItem
+from platform_models import StockDailyNoTradeItem, StockQuoteItem
 
 TDX_PACKAGE_URL = "https://www.tdx.com.cn/products/data/data/g4day/{ymd}.zip"
 TDX_BJ_FIRST_DAY = "20220506"
@@ -32,6 +34,7 @@ _PUBLIC_A_SHARE_PREFIXES = {
     "sh": ("600", "601", "603", "605", "688"),
     "sz": ("000", "001", "002", "003", "300", "301", "302"),
 }
+EVIDENCE_ROOT_ENV = "A_STOCK_DATA_EVIDENCE_ROOT"
 
 
 def normalize_stock_code(value: object) -> str:
@@ -172,21 +175,101 @@ def _parse_package(
     return rows
 
 
-def _fetch_package(ymd: str, http_get: Callable[[str], tuple[int, bytes]] | None = None) -> tuple[str, bytes]:
+def _fetch_package(
+    ymd: str,
+    http_get: Callable[[str], tuple[int, bytes] | tuple[int, bytes, str]] | None = None,
+) -> tuple[str, bytes]:
     url = TDX_PACKAGE_URL.format(ymd=ymd)
+    status: int | None = None
+    content = b""
+    content_type = ""
     try:
-        status, content = http_get(url) if http_get else _urllib_get(url)
+        response = http_get(url) if http_get else _urllib_get(url)
+        if len(response) == 2:
+            status, content = response
+        else:
+            status, content, content_type = response
     except urllib.error.HTTPError as exc:
+        status = exc.code
+        content_type = str(exc.headers.get("Content-Type", "")) if exc.headers else ""
+        try:
+            content = exc.read()
+        except Exception:
+            content = b""
         if exc.code == 404:
-            raise ValueError(f"no TDX package for {ymd}: non-trading day or not published") from exc
-        raise RuntimeError(f"TDX package HTTP {exc.code}") from exc
-    if status == 404:
-        raise ValueError(f"no TDX package for {ymd}: non-trading day or not published")
-    if status < 200 or status >= 300:
-        raise RuntimeError(f"TDX package HTTP {status}")
-    if not content.startswith(b"PK"):
-        raise RuntimeError("TDX response is not a ZIP archive")
-    return url, content
+            error = ValueError(f"no TDX package for {ymd}: non-trading day or not published")
+        else:
+            error = RuntimeError(f"TDX package HTTP {exc.code}")
+        _write_failure_evidence(url, status, content_type, content, error)
+        raise error from exc
+    except Exception as exc:
+        _write_failure_evidence(url, status, content_type, content, exc)
+        raise
+    try:
+        if status == 404:
+            raise ValueError(f"no TDX package for {ymd}: non-trading day or not published")
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"TDX package HTTP {status}")
+        if not content.startswith(b"PK"):
+            raise RuntimeError("TDX response is not a ZIP archive")
+        return url, content
+    except Exception as exc:
+        _write_failure_evidence(url, status, content_type, content, exc)
+        raise
+
+
+def _write_failure_evidence(
+    requested_url: str,
+    status: int | None,
+    content_type: str,
+    content: bytes,
+    error: Exception,
+) -> Path | None:
+    evidence_root = os.getenv(EVIDENCE_ROOT_ENV, "").strip()
+    if not evidence_root:
+        return None
+    try:
+        captured_time = datetime.now(timezone.utc)
+        captured_at = captured_time.isoformat()
+        directory = Path(evidence_root) / captured_time.strftime("%Y%m%dT%H%M%S%fZ")
+        directory.mkdir(parents=True, exist_ok=False)
+        raw_path = directory / "response.raw"
+        raw_path.write_bytes(content)
+        parts = urlsplit(requested_url)
+        manifest = {
+            "artifact_type": "a_stock_data_tdx_http_failure_evidence",
+            "source": "a_stock_data",
+            "requested_url": requested_url,
+            "request_path": parts.path,
+            "http_status": status,
+            "content_type": content_type,
+            "response_file": raw_path.name,
+            "response_sha256": hashlib.sha256(content).hexdigest(),
+            "failure_class": _tdx_failure_class(error),
+            "error_type": type(error).__name__,
+            "error": str(error),
+            "captured_at": captured_at,
+        }
+        (directory / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return directory
+    except Exception as evidence_error:
+        error.add_note(f"failed to save a-stock-data HTTP evidence: {type(evidence_error).__name__}: {evidence_error}")
+        return None
+
+
+def _tdx_failure_class(error: Exception) -> str:
+    if isinstance(error, ValueError) and "non-trading day" in str(error):
+        return "http_404_non_trading_day_or_unpublished"
+    if isinstance(error, RuntimeError) and "HTTP" in str(error):
+        return "http_error"
+    if isinstance(error, RuntimeError) and "ZIP archive" in str(error):
+        return "invalid_zip"
+    if isinstance(error, urllib.error.URLError):
+        return "transport_error"
+    return "provider_error"
 
 
 @lru_cache(maxsize=64)
@@ -213,10 +296,10 @@ def _cached_package(ymd: str) -> tuple[str, bytes]:
         Path(temp_name).unlink(missing_ok=True)
 
 
-def _urllib_get(url: str) -> tuple[int, bytes]:
+def _urllib_get(url: str) -> tuple[int, bytes, str]:
     request = urllib.request.Request(url, headers={"User-Agent": "QuoteMux/a-stock-data"})
     with urllib.request.urlopen(request, timeout=90) as response:
-        return int(response.status), response.read()
+        return int(response.status), response.read(), str(response.headers.get("Content-Type", ""))
 
 
 def _is_index_row(row: dict[str, Any]) -> bool:
@@ -259,6 +342,22 @@ def get_stock_daily_no_trade_placeholders(trade_date: str) -> dict[str, Any]:
     _parse_package(content, ymd, no_trade=rows)
     rows = [row for row in rows if _is_public_a_share(row.get("market"), row.get("code"))]
     return {"source_url": url, "archive_sha256": hashlib.sha256(content).hexdigest(), "rows": rows}
+
+
+def get_stock_daily_no_trade(trade_date: str) -> list[StockDailyNoTradeItem]:
+    """Return explicit zero-trade observations for ordinary Shanghai/Shenzhen A shares."""
+    result = get_stock_daily_no_trade_placeholders(trade_date)
+    return [
+        StockDailyNoTradeItem(
+            code=normalize_stock_code(f"{row['market']}{row['code']}"),
+            trade_time=_normalize_date(trade_date),
+            volume=float(row.get("volume", 0)),
+            amount=float(row.get("amount", 0)),
+            trade_status="no_trade",
+            source=str(result["source_url"]),
+        )
+        for row in result["rows"]
+    ]
 
 
 def _to_items(rows: list[dict[str, Any]], adjust: str = "none") -> list[StockQuoteItem]:
