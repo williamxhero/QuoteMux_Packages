@@ -18,6 +18,8 @@ from platform_models import (
     StockMoneyFlowItem,
     StockMoneyFlowSourceNativeItem,
     StockDividendSourceNativeItem,
+    StockPytdxFinanceInfoItem,
+    StockPytdxXdxrItem,
     StockQuoteItem,
     StockTransactionItem,
 )
@@ -81,6 +83,40 @@ def _dividend_candidate_file() -> Path:
     if not candidates:
         raise HistoricalCandidateUnavailable(f"dividend candidate aggregate is unavailable: {root}")
     return candidates[-1]
+
+
+def _pytdx_candidate_file(env_name: str, default_name: str) -> Path:
+    raw = os.getenv(env_name, "").strip()
+    if not raw:
+        raise HistoricalCandidateUnavailable(f"historical PyTDX candidate provider requires {env_name}")
+    root = Path(raw).expanduser()
+    if not root.is_absolute():
+        raise HistoricalCandidateUnavailable(f"{env_name} must be absolute")
+    path = root if root.is_file() else root / default_name
+    if not path.is_file():
+        raise HistoricalCandidateUnavailable(f"PyTDX candidate rows file is unavailable: {path}")
+    return path
+
+
+def _load_pytdx_rows(path: Path, manifest_name: str, digest_field: str = "rows_sha256") -> list[dict[str, Any]]:
+    data = path.read_bytes()
+    manifest_path = path.with_name(manifest_name)
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        payload = json.loads(data.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable("PyTDX candidate archive is invalid") from exc
+    if not isinstance(manifest, dict) or manifest.get("formal_admission") is not False or manifest.get("production_write") is not False:
+        raise HistoricalCandidateUnavailable("PyTDX candidate archive must remain non-formal and production-free")
+    expected_digest = manifest.get(digest_field)
+    actual_digest = hashlib.sha256(data).hexdigest()
+    if not isinstance(expected_digest, str) or expected_digest != actual_digest:
+        raise HistoricalCandidateUnavailable(
+            f"PyTDX candidate rows SHA-256 disagrees expected={expected_digest} actual={actual_digest}"
+        )
+    if not isinstance(payload, list) or not all(isinstance(row, dict) for row in payload):
+        raise HistoricalCandidateUnavailable("PyTDX candidate rows must be an array of objects")
+    return payload
 
 
 def _daily_candidate_file() -> Path:
@@ -651,6 +687,100 @@ def get_stock_dividend_source_native_snapshot(
                 )
             )
     return sorted(result, key=lambda item: (item.code, item.source))
+
+
+def get_stock_pytdx_finance_info_source_native_snapshot(
+    target_date: str, view: str = "main"
+) -> list[StockPytdxFinanceInfoItem]:
+    """Return raw PyTDX finance-info observations from the candidate archive."""
+    del view
+    normalized_date = _iso_date(target_date)
+    rows = _load_pytdx_rows(
+        _pytdx_candidate_file("QUOTEMUX_HISTORICAL_PYTDX_FINANCE_INFO_ROOT", "rows.json"),
+        "manifest.json",
+    )
+    result: list[StockPytdxFinanceInfoItem] = []
+    for row in rows:
+        market, code = str(row.get("market", "")).upper(), str(row.get("code", ""))
+        if not _in_scope(market, code):
+            raise HistoricalCandidateUnavailable(f"PyTDX finance-info row is outside SH/SZ scope: {market}.{code}")
+        row_target = _iso_date(row.get("target_date"))
+        if row_target != normalized_date:
+            continue
+        raw_fields = row.get("raw_finance_info")
+        if not isinstance(raw_fields, dict):
+            raise HistoricalCandidateUnavailable(f"PyTDX finance-info raw fields are invalid: {market}.{code}")
+        updated_date = _iso_date(row.get("updated_date"))
+        updated_on_or_before = row.get("updated_on_or_before_target")
+        if not isinstance(updated_on_or_before, bool):
+            raise HistoricalCandidateUnavailable(f"PyTDX finance-info as-of flag is invalid: {market}.{code}")
+        result.append(
+            StockPytdxFinanceInfoItem(
+                code=code,
+                market=market,
+                target_date=row_target,
+                source="pytdx_finance_info",
+                updated_date=updated_date,
+                updated_on_or_before_target=updated_on_or_before,
+                raw_finance_info=raw_fields,
+                candidate_status=str(row.get("candidate_status") or "candidate"),
+            )
+        )
+    return sorted(result, key=lambda item: (item.code, item.market))
+
+
+def get_stock_pytdx_xdxr_source_native_snapshot(
+    trade_date: str, view: str = "main"
+) -> list[StockPytdxXdxrItem]:
+    """Return raw PyTDX XDXR as-of share-change observations."""
+    del view
+    normalized_date = _iso_date(trade_date)
+    rows = _load_pytdx_rows(
+        _pytdx_candidate_file("QUOTEMUX_HISTORICAL_PYTDX_XDXR_ROOT", "asof_share_candidates.json"),
+        "manifest.json",
+        "asof_share_candidates_sha256",
+    )
+    result: list[StockPytdxXdxrItem] = []
+    numeric_fields = (
+        "tdx_total_share_before_event",
+        "tdx_total_share_after_event",
+        "tdx_float_share_before_event",
+        "tdx_float_share_after_event",
+    )
+    for row in rows:
+        market, code = str(row.get("market", "")).upper(), str(row.get("code", ""))
+        if not _in_scope(market, code):
+            raise HistoricalCandidateUnavailable(f"PyTDX XDXR row is outside SH/SZ scope: {market}.{code}")
+        row_date = _iso_date(row.get("trade_date"))
+        if row_date != normalized_date:
+            continue
+        asof = row.get("target_date_asof_candidate")
+        if not isinstance(asof, bool):
+            raise HistoricalCandidateUnavailable(f"PyTDX XDXR as-of flag is invalid: {market}.{code}")
+        event_count = row.get("source_event_count")
+        if isinstance(event_count, bool) or not isinstance(event_count, int) or event_count < 0:
+            raise HistoricalCandidateUnavailable(f"PyTDX XDXR event count is invalid: {market}.{code}")
+        values: dict[str, float | None] = {}
+        for field in numeric_fields:
+            value = row.get(field)
+            if value is not None and not _finite_number(value):
+                raise HistoricalCandidateUnavailable(f"PyTDX XDXR value is invalid: {market}.{code}.{field}")
+            values[field] = float(value) if value is not None else None
+        result.append(
+            StockPytdxXdxrItem(
+                code=code,
+                market=market,
+                trade_date=row_date,
+                source="pytdx_xdxr_info",
+                last_capital_change_event_date=_iso_date(row.get("last_capital_change_event_date")),
+                target_date_asof_candidate=asof,
+                source_event_count=event_count,
+                **values,
+                tdx_share_unit_hint=str(row.get("tdx_share_unit_hint") or ""),
+                candidate_status="candidate",
+            )
+        )
+    return sorted(result, key=lambda item: (item.code, item.market))
 
 
 def get_index_quotes(

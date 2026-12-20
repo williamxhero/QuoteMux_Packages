@@ -62,6 +62,20 @@
       "notes": "读取最新股息候选聚合中的 Eastmoney、Sina HTML 和 Yahoo source-specific 字段及状态，不映射正式 dv_ratio/dv_ttm，不加入正式 source order。"
     },
     {
+      "capability_id": "stocks.finance.pytdx_finance_info_source_native",
+      "support_level": "partial",
+      "handler_name": "get_stock_pytdx_finance_info_source_native_snapshot",
+      "mergeable": false,
+      "notes": "读取 PyTDX get_finance_info 原始候选字段与目标日前更新时间，不做单位归一化或正式财务指标映射。"
+    },
+    {
+      "capability_id": "stocks.corporate_actions.pytdx_xdxr_source_native",
+      "support_level": "partial",
+      "handler_name": "get_stock_pytdx_xdxr_source_native_snapshot",
+      "mergeable": false,
+      "notes": "读取 PyTDX get_xdxr_info 的截至目标日股本变动摘要，保留 tdx 原始字段和单位提示，不映射正式股本或分红事实。"
+    },
+    {
       "capability_id": "stocks.indicators.daily_basic",
       "support_level": "partial",
       "handler_name": "get_stock_daily_basic",
@@ -95,6 +109,8 @@
     "get_stock_money_flow_snapshot": "quotemux_packages.historical_candidate.source:get_stock_money_flow_snapshot",
     "get_stock_money_flow_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_money_flow_source_native_snapshot",
     "get_stock_dividend_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_dividend_source_native_snapshot",
+    "get_stock_pytdx_finance_info_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_pytdx_finance_info_source_native_snapshot",
+    "get_stock_pytdx_xdxr_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_pytdx_xdxr_source_native_snapshot",
     "get_stock_daily_basic": "quotemux_packages.historical_candidate.source:get_stock_daily_basic",
     "get_stock_daily_valuation": "quotemux_packages.historical_candidate.source:get_stock_daily_valuation",
     "get_stock_daily_market_value": "quotemux_packages.historical_candidate.source:get_stock_daily_market_value"
