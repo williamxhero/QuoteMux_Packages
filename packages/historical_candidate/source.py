@@ -16,6 +16,7 @@ from platform_models import (
     StockDailyMarketValueItem,
     StockDailyValuationItem,
     StockMoneyFlowItem,
+    StockMoneyFlowSourceNativeItem,
     StockQuoteItem,
     StockTransactionItem,
 )
@@ -561,6 +562,34 @@ def get_stock_money_flow_snapshot(trade_date: str, view: str) -> list[StockMoney
         )
         for row in sorted(rows, key=lambda item: (str(item["code"]), str(item.get("market", ""))))
     ]
+
+
+def get_stock_money_flow_source_native_snapshot(
+    trade_date: str, view: str = "main"
+) -> list[StockMoneyFlowSourceNativeItem]:
+    """Return preserved SuperMind provider-native money-flow amounts.
+
+    The XL/L/M fields are kept under their original names and source identity.
+    They are not assigned to the formal ``active_buy_amount`` contract.
+    """
+    del view
+    rows = _load_rows(_candidate_file(), trade_date)
+    result: list[StockMoneyFlowSourceNativeItem] = []
+    for row in sorted(rows, key=lambda item: (str(item["code"]), str(item.get("market", "")))):
+        sources = row.get("candidate_sources")
+        source_row = sources.get("supermind_iwencai") if isinstance(sources, dict) else None
+        if not isinstance(source_row, dict):
+            source_row = {}
+        result.append(
+            StockMoneyFlowSourceNativeItem(
+                code=str(row["code"]),
+                trade_date=trade_date,
+                source="supermind_iwencai",
+                active_buy_xl_l_m_amount=source_row.get("active_buy_xl_l_m_amount"),
+                active_sell_xl_l_m_amount=source_row.get("active_sell_xl_l_m_amount"),
+            )
+        )
+    return result
 
 
 def get_index_quotes(
