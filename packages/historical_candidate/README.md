@@ -8,6 +8,8 @@
 
 `stocks.indicators.dividend_source_native` 读取 `QUOTEMUX_HISTORICAL_DIVIDEND_CANDIDATE_ROOT` 指向的最新股息候选聚合，逐证券返回 Eastmoney、Sina HTML 和 Yahoo Chart 的 source-specific 候选值及状态。结果保留原始来源字段，不映射正式估值字段。
 
+`stocks.finance.pytdx_finance_info_source_native` 和 `stocks.corporate_actions.pytdx_xdxr_source_native` 分别读取 `QUOTEMUX_HISTORICAL_PYTDX_FINANCE_INFO_ROOT` 与 `QUOTEMUX_HISTORICAL_PYTDX_XDXR_ROOT` 下的 PyTDX 原始候选。前者保留 `raw_finance_info`、更新时间和目标日前标志，后者保留截至目标日的 `tdx_*` 股本字段、事件数量和原始单位提示。两者只供开发、诊断和回测，不映射正式财务或股本事实。
+
 ## 开发环境用法
 
 将 `QUOTEMUX_HISTORICAL_CANDIDATE_ROOT` 指向包含 `merged-candidate-v2/rows.json` 和 `manifest.json` 的归档根目录，再在开发 profile 的 `stocks.indicators.money_flow.snapshot` source order 中显式加入 `historical_candidate`。不要把它加入正式 backfill profile。直接调用 handler 也可用于离线回测，调用前会校验 `rows_sha256`。
