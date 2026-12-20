@@ -2,8 +2,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+import json
+import os
+from pathlib import Path
 from threading import local
 from zoneinfo import ZoneInfo
 
@@ -41,6 +44,7 @@ MINUTES_PER_TRADE_DAY = 242
 DAILY_FREQS = {"1d", "1w", "1mo"}
 _CLIENT_STATE = local()
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+EVIDENCE_ROOT_ENV = "OPENTDX_EVIDENCE_ROOT"
 
 
 @dataclass(frozen=True)
@@ -151,12 +155,45 @@ def _call_tdx(api_name: str, func, *args, **kwargs):
 
     try:
         return call_provider_api("opentdx", api_name, _invoke)
-    except Exception:
+    except Exception as exc:
+        _write_opentdx_evidence(api_name, "", "request_error", exc)
         try:
             client.__exit__(None, None, None)
         finally:
             _CLIENT_STATE.client = None
         raise
+
+
+def _write_opentdx_evidence(
+    api_name: str,
+    code: str,
+    outcome: str,
+    error: Exception | None,
+) -> Path | None:
+    evidence_root = os.getenv(EVIDENCE_ROOT_ENV, "").strip()
+    if not evidence_root:
+        return None
+    try:
+        captured_at = datetime.now(timezone.utc)
+        directory = Path(evidence_root) / captured_at.strftime("%Y%m%dT%H%M%S%fZ")
+        directory.mkdir(parents=True, exist_ok=False)
+        payload = {
+            "artifact_type": "opentdx_request_failure_evidence",
+            "provider": "opentdx",
+            "api_name": api_name,
+            "code": code,
+            "outcome": outcome,
+            "error_type": type(error).__name__ if error is not None else None,
+            "error": str(error) if error is not None else "",
+            "captured_at_utc": captured_at.isoformat(),
+        }
+        (directory / "manifest.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return directory
+    except Exception:
+        return None
 
 
 def _current_target_interval(effective_now: str) -> datetime:
@@ -203,8 +240,10 @@ def get_current_stock_bars(codes: list[str], effective_now: str) -> CurrentStock
             ))
             attempts.append(CurrentBarNodeAttempt(normalized, "opentdx", "ok"))
         except TimeoutError as exc:
+            _write_opentdx_evidence("current_bar", normalized, "timeout", exc)
             attempts.append(CurrentBarNodeAttempt(normalized, "opentdx", "timeout", str(exc)))
         except Exception as exc:
+            _write_opentdx_evidence("current_bar", normalized, "request_error", exc)
             attempts.append(CurrentBarNodeAttempt(normalized, "opentdx", "error", str(exc)))
     return CurrentStockBarsResult(tuple(bars), tuple(attempts))
 
@@ -423,8 +462,9 @@ def get_stock_quotes(
         if need_refresh:
             try:
                 fetched_df = _fetch_stock_intraday_frame(normalized_code, request_start_dt, request_end_dt, adjust) if intraday else _fetch_stock_daily_frame(normalized_code, freq, request_start_dt, request_end_dt, adjust)
-            except Exception:
+            except Exception as exc:
                 # 单只股票连接失败不能丢弃同批其他股票，缺口交给后续 provider 或下一轮补采。
+                _write_opentdx_evidence("stock_kline", normalized_code, "request_error", exc)
                 fetched_df = pd.DataFrame()
             if not fetched_df.empty:
                 merged_df = merge_cache_frame(cache_df, fetched_df, ["code", "trade_time", "freq"], ["trade_time"])

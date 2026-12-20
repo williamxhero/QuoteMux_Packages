@@ -282,8 +282,11 @@ def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -
             end_date=end_value.replace("-", ""),
             adjust="hfq-factor",
         )
-    except Exception:
-        return []
+    except Exception as exc:
+        # A transport or provider failure is distinct from a successful empty
+        # history. Preserve that distinction so callers can record a gap and
+        # retry or use another source instead of treating it as no factor.
+        raise RuntimeError("AKShare adjustment-factor request failed") from exc
     if daily is None or daily.empty or factors is None or factors.empty:
         return []
     daily_dates = pd.to_datetime(daily["date"] if "date" in daily.columns else daily.index, errors="coerce")

@@ -1,8 +1,15 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
+from html.parser import HTMLParser
+import json
+import os
 import re
+from pathlib import Path
 from typing import Literal, TypedDict
+from urllib.parse import parse_qsl, urlsplit
 
 from playwright.sync_api import Browser, Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
@@ -23,6 +30,18 @@ LimitStockType = Literal["limit_up", "limit_down"]
 
 LIMIT_UP_URL = "https://quote.eastmoney.com/ztb/detail"
 LIMIT_DOWN_URL = "https://quote.eastmoney.com/ztb/detail#type=dtgc"
+EVIDENCE_ROOT_ENV = "CRAWLER_PROVIDER_EVIDENCE_ROOT"
+PARSE_RULE = {
+    "initial_wait": "domcontentloaded",
+    "table_ready_selector": "table tbody tr",
+    "load_more_selector": "table tfoot",
+    "header_selector": "table thead.originhead th",
+    "code_header": "代码",
+    "name_header": "名称",
+    "row_fields": ["td[index(code_header)]", "td[index(name_header)]"],
+    "stock_scope": "ordinary SHSE/SZSE A shares only",
+    "load_more_limit": 50,
+}
 
 
 def crawl_limit_stock_list() -> LimitStockListResult:
@@ -60,13 +79,89 @@ def _route_page_resource(route) -> None:
 def _crawl_one_pool(browser: Browser, url: str, stock_type: LimitStockType) -> list[LimitStock]:
     page = browser.new_page(viewport={"width": 1365, "height": 900})
     page.route("**/*", _route_page_resource)
+    response = None
     try:
-        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        response = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        if response is not None:
+            raw_html = response.body().decode("utf-8", errors="replace")
+            static_rows = _extract_stock_rows_from_html(raw_html)
+            has_pagination_marker = "加载更多" in raw_html or "下一页" in raw_html
+            if static_rows is not None and not has_pagination_marker:
+                return _filter_stock_rows(static_rows)
         page.wait_for_selector("table tbody tr", timeout=30000)
         _load_all_rows(page, stock_type)
         return _extract_stock_rows(page)
+    except Exception as exc:
+        evidence_root = os.getenv(EVIDENCE_ROOT_ENV, "").strip()
+        if evidence_root:
+            try:
+                _write_failure_evidence(Path(evidence_root), url, stock_type, page, response, exc)
+            except Exception as evidence_exc:
+                exc.add_note(f"failed to save crawler HTML evidence: {type(evidence_exc).__name__}: {evidence_exc}")
+        raise
     finally:
         page.close()
+
+
+def _write_failure_evidence(
+    evidence_root: Path,
+    requested_url: str,
+    stock_type: LimitStockType,
+    page: Page,
+    response,
+    error: Exception,
+) -> Path:
+    evidence_root.mkdir(parents=True, exist_ok=True)
+    captured_at = datetime.now(timezone.utc)
+    suffix = captured_at.strftime("%Y%m%dT%H%M%S%fZ")
+    evidence_dir = evidence_root / f"{suffix}-{stock_type}"
+    evidence_dir.mkdir()
+
+    raw_response = response.body() if response is not None else b""
+    rendered_html = page.content().encode("utf-8")
+    static_rows = _extract_stock_rows_from_html(raw_response.decode("utf-8", errors="replace"))
+    response_headers = response.headers if response is not None else {}
+    content_type = str(response_headers.get("content-type", ""))
+    charset_match = re.search(r"charset\s*=\s*['\"]?([^;\s'\"]+)", content_type, re.IGNORECASE)
+    html_charset = re.search(rb"<meta[^>]+charset\s*=\s*['\"]?([^\s'\">]+)", raw_response[:4096], re.IGNORECASE)
+    encoding = charset_match.group(1) if charset_match else (html_charset.group(1).decode("ascii", errors="replace") if html_charset else "unknown")
+    requested = urlsplit(requested_url)
+    final_url = str(getattr(response, "url", "") or getattr(page, "url", "") or "")
+    iframe_urls = page.locator("iframe").evaluate_all("frames => frames.map(frame => frame.src)")
+    error_text = str(error)
+    failure_status = "login_iframe_intercepted" if any("login" in str(value).lower() for value in iframe_urls) and "intercept" in error_text.lower() else "crawl_failed"
+
+    raw_path = evidence_dir / "response.raw.html"
+    rendered_path = evidence_dir / "rendered.html"
+    manifest_path = evidence_dir / "manifest.json"
+    raw_path.write_bytes(raw_response)
+    rendered_path.write_bytes(rendered_html)
+    manifest = {
+        "artifact_type": "crawler_provider_html_failure_evidence",
+        "source": "eastmoney_limit_stock_list",
+        "stock_type": stock_type,
+        "requested_url": requested_url,
+        "request_params": dict(parse_qsl(requested.query, keep_blank_values=True)),
+        "url_fragment": requested.fragment,
+        "http_status": getattr(response, "status", None),
+        "final_url": final_url,
+        "content_type": content_type,
+        "encoding": encoding,
+        "raw_response_file": raw_path.name,
+        "raw_response_sha256": hashlib.sha256(raw_response).hexdigest(),
+        "rendered_html_file": rendered_path.name,
+        "rendered_html_sha256": hashlib.sha256(rendered_html).hexdigest(),
+        "parse_rule": PARSE_RULE,
+        "html_fallback_attempted": True,
+        "html_fallback_rows": len(static_rows) if static_rows is not None else 0,
+        "iframe_urls": iframe_urls,
+        "failure_status": failure_status,
+        "error_type": type(error).__name__,
+        "error": error_text,
+        "captured_at_utc": captured_at.isoformat(),
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return evidence_dir
 
 
 def _load_all_rows(page: Page, stock_type: LimitStockType) -> None:
@@ -113,6 +208,10 @@ def _extract_stock_rows(page: Page) -> list[LimitStock]:
         })""",
         {"codeIndex": code_index, "nameIndex": name_index},
     )
+    return _filter_stock_rows(rows)
+
+
+def _filter_stock_rows(rows: list[dict[str, object]]) -> list[LimitStock]:
     result: list[LimitStock] = []
     for row in rows:
         code = str(row["code"]).strip()
@@ -127,6 +226,59 @@ def _extract_stock_rows(page: Page) -> list[LimitStock]:
             continue
         result.append({"code": code, "name": name})
     return result
+
+
+class _SimpleTableParser(HTMLParser):
+    """Extract table rows from a static HTML response without JavaScript."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._table_depth = 0
+        self._row: list[str] | None = None
+        self._cell: list[str] | None = None
+        self.rows: list[list[str]] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        tag = tag.lower()
+        if tag == "table":
+            self._table_depth += 1
+        elif self._table_depth and tag == "tr":
+            self._row = []
+        elif self._row is not None and tag in {"th", "td"}:
+            self._cell = []
+
+    def handle_data(self, data: str) -> None:
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in {"th", "td"} and self._cell is not None and self._row is not None:
+            self._row.append(" ".join("".join(self._cell).split()))
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            if self._row:
+                self.rows.append(self._row)
+            self._row = None
+        elif tag == "table" and self._table_depth:
+            self._table_depth -= 1
+
+
+def _extract_stock_rows_from_html(html: str) -> list[dict[str, str]] | None:
+    parser = _SimpleTableParser()
+    parser.feed(html)
+    for header_index, header in enumerate(parser.rows):
+        if "代码" not in header or "名称" not in header:
+            continue
+        code_index = header.index("代码")
+        name_index = header.index("名称")
+        rows: list[dict[str, str]] = []
+        for row in parser.rows[header_index + 1 :]:
+            if len(row) <= max(code_index, name_index):
+                continue
+            rows.append({"code": row[code_index], "name": row[name_index]})
+        return rows
+    return None
 
 
 def _get_table_foot_text(page: Page) -> str:

@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from datetime import timezone
+import hashlib
+import json
 import os
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -47,6 +51,7 @@ DEFAULT_SERVERS = (
     ("218.6.170.47", 7709),
     ("124.70.199.56", 7709),
 )
+EVIDENCE_ROOT_ENV = "MOOTDX_EVIDENCE_ROOT"
 MOOTDX_BAR_PAGE_SIZE = 800
 # Keep one provider page so recovery can refetch a completed Bar even when the
 # minute-level recovery timer was unavailable for several trading sessions.
@@ -122,14 +127,51 @@ def _call_mootdx(api_name: str, callback):
                 client = Quotes.factory(market="std", server=server, bestip=False, timeout=10)
                 return callback(client)
             result = call_provider_api("mootdx", api_name, _invoke)
-            if hasattr(result, "empty") and bool(result.empty):
+            if result is None or (hasattr(result, "empty") and bool(result.empty)):
+                _write_mootdx_evidence(api_name, server, "empty_response", None, 0)
                 continue
             return result
         except Exception as exc:
             last_error = exc
+            _write_mootdx_evidence(api_name, server, "request_error", exc, None)
     if last_error is not None:
         raise last_error
     return pd.DataFrame()
+
+
+def _write_mootdx_evidence(
+    api_name: str,
+    server: tuple[str, int],
+    outcome: str,
+    error: Exception | None,
+    row_count: int | None,
+) -> Path | None:
+    evidence_root = os.getenv(EVIDENCE_ROOT_ENV, "").strip()
+    if not evidence_root:
+        return None
+    try:
+        captured_at = datetime.now(timezone.utc)
+        directory = Path(evidence_root) / captured_at.strftime("%Y%m%dT%H%M%S%fZ")
+        directory.mkdir(parents=True, exist_ok=False)
+        payload = {
+            "artifact_type": "mootdx_request_failure_evidence",
+            "provider": "mootdx",
+            "api_name": api_name,
+            "server": f"{server[0]}:{server[1]}",
+            "outcome": outcome,
+            "row_count": row_count,
+            "response_sha256": hashlib.sha256(b"").hexdigest() if outcome == "empty_response" else None,
+            "error_type": type(error).__name__ if error is not None else None,
+            "error": str(error) if error is not None else "",
+            "captured_at_utc": captured_at.isoformat(),
+        }
+        (directory / "manifest.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return directory
+    except Exception:
+        return None
 
 
 def _resolve_time_window(

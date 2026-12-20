@@ -275,8 +275,10 @@ def _fetch_index_history_frame(index_code: str, freq: str, start_dt: datetime, e
 def _fetch_board_history_frame(board_code: str, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
     try:
         result = _call_ef("stock.get_history_bill", ef.stock.get_history_bill, board_code)
-    except Exception:
-        return pd.DataFrame()
+    except Exception as exc:
+        # Keep transport/provider failures distinct from a successful empty
+        # board history so callers can record the gap and retry another source.
+        raise RuntimeError("eFinance board history request failed") from exc
     if result is None or result.empty:
         return pd.DataFrame()
     work = result.copy()

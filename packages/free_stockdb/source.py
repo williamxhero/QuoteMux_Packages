@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from datetime import timezone
+import hashlib
+import json
 import re
 import math
+import os
+from pathlib import Path
 from typing import Any
 
 import msgpack
@@ -16,6 +21,7 @@ from quotemux.infra.provider_runtime.core import call_provider_api
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 7899
 DAILY_FREQ = "1d"
+EVIDENCE_ROOT_ENV = "FREE_STOCKDB_EVIDENCE_ROOT"
 
 
 class FreeStockdbError(RuntimeError):
@@ -112,7 +118,9 @@ def _row_from_payload(payload: Any) -> dict[str, Any] | None:
         # a one-element data/result container; accept those without broadening
         # the query beyond one exact key.
         for key in ("data", "result", "value"):
-            if key in payload and isinstance(payload[key], (dict, list)):
+            if key in payload:
+                if not isinstance(payload[key], (dict, list)):
+                    raise FreeStockdbError("free-stockdb exact-key response has an unexpected shape")
                 return _row_from_payload(payload[key])
         return {str(key): value for key, value in payload.items()}
     if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], dict):
@@ -131,12 +139,126 @@ def _query(code: str, trade_date: str, *, session: requests.Session | None = Non
 def _query_http(code: str, trade_date: str, *, session: requests.Session | None = None) -> dict[str, Any] | None:
     host, port = _endpoint()
     url = f"http://{host}:{port}/"
-    response = (session or requests).get(
-        url,
-        params={"cmd": "get", "t": f"日k:{code}:{trade_date}"},
-        timeout=10,
-    )
-    return _row_from_payload(_decode_response(response))
+    params = {"cmd": "get", "t": f"日k:{code}:{trade_date}"}
+    response = None
+    try:
+        response = (session or requests).get(url, params=params, timeout=10)
+        row = _row_from_payload(_decode_response(response))
+        if row is None:
+            _write_empty_response_evidence(url, params, response, code, trade_date)
+        return row
+    except Exception as exc:
+        _write_failure_evidence(url, params, response, code, trade_date, exc)
+        raise
+
+
+def _failure_class(error: Exception) -> str:
+    if isinstance(error, requests.HTTPError):
+        return "http_error"
+    if isinstance(error, requests.RequestException):
+        return "transport_error"
+    if isinstance(error, FreeStockdbError):
+        message = str(error)
+        if "not valid MessagePack" in message:
+            return "invalid_msgpack"
+        if "unexpected shape" in message:
+            return "unexpected_payload_shape"
+        return "protocol_error"
+    return "provider_error"
+
+
+def _write_failure_evidence(
+    requested_url: str,
+    request_params: dict[str, str],
+    response: Any,
+    code: str,
+    trade_date: str,
+    error: Exception,
+) -> Path | None:
+    raw = bytes(getattr(response, "content", b"") or b"")
+    evidence_root = os.getenv(EVIDENCE_ROOT_ENV, "").strip()
+    if not evidence_root:
+        return None
+    try:
+        captured_at = datetime.now(timezone.utc)
+        evidence_dir = Path(evidence_root) / captured_at.strftime("%Y%m%dT%H%M%S%fZ")
+        evidence_dir.mkdir(parents=True, exist_ok=False)
+        raw_path = evidence_dir / "response.raw"
+        raw_path.write_bytes(raw)
+        headers = getattr(response, "headers", {}) or {}
+        manifest = {
+            "artifact_type": "free_stockdb_http_failure_evidence",
+            "provider": "free_stockdb",
+            "capability": "stocks.quotes.daily",
+            "requested_url": requested_url,
+            "request_params": request_params,
+            "code": code,
+            "trade_date": trade_date,
+            "http_status": getattr(response, "status_code", None) if response is not None else None,
+            "content_type": str(headers.get("content-type", "")),
+            "response_file": raw_path.name,
+            "response_sha256": hashlib.sha256(raw).hexdigest(),
+            "failure_class": _failure_class(error),
+            "error_type": type(error).__name__,
+            "error": str(error),
+            "captured_at_utc": captured_at.isoformat(),
+        }
+        (evidence_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return evidence_dir
+    except Exception as evidence_error:
+        error.add_note(f"failed to save free-stockdb HTTP evidence: {type(evidence_error).__name__}: {evidence_error}")
+        return None
+
+
+def _write_empty_response_evidence(
+    requested_url: str,
+    request_params: dict[str, str],
+    response: Any,
+    code: str,
+    trade_date: str,
+) -> Path | None:
+    """Persist a successful HTTP response that contains no exact-key row.
+
+    The provider contract treats an empty exact key as a valid miss. Keeping
+    the raw response and request metadata makes that distinction auditable
+    without turning the miss into a provider exception.
+    """
+    raw = bytes(getattr(response, "content", b"") or b"")
+    evidence_root = os.getenv(EVIDENCE_ROOT_ENV, "").strip()
+    if not evidence_root:
+        return None
+    try:
+        captured_at = datetime.now(timezone.utc)
+        evidence_dir = Path(evidence_root) / captured_at.strftime("%Y%m%dT%H%M%S%fZ")
+        evidence_dir.mkdir(parents=True, exist_ok=False)
+        raw_path = evidence_dir / "response.raw"
+        raw_path.write_bytes(raw)
+        headers = getattr(response, "headers", {}) or {}
+        manifest = {
+            "artifact_type": "free_stockdb_http_empty_response_evidence",
+            "provider": "free_stockdb",
+            "capability": "stocks.quotes.daily",
+            "requested_url": requested_url,
+            "request_params": request_params,
+            "code": code,
+            "trade_date": trade_date,
+            "http_status": getattr(response, "status_code", None),
+            "content_type": str(headers.get("content-type", "")),
+            "response_file": raw_path.name,
+            "response_sha256": hashlib.sha256(raw).hexdigest(),
+            "result": "source_empty_no_local_data",
+            "captured_at_utc": captured_at.isoformat(),
+        }
+        (evidence_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return evidence_dir
+    except Exception:
+        return None
 
 
 def _quote(code: str, trade_date: str, row: dict[str, Any], adjust: str) -> StockQuoteItem:

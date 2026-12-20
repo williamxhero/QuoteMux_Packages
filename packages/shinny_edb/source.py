@@ -15,6 +15,7 @@ from quotemux_packages.shinny_edb.actual_contract_capture import (
     ShinnyEdbCaptureError,
     ShinnyEdbCaptureValidationError,
     ShinnyEdbHistoryUnavailableError,
+    _write_http_failure_evidence,
     capture_future_actual_contract_1m,
 )
 
@@ -30,19 +31,17 @@ def _timeout_seconds() -> float:
 
 
 def _fetch_csv(symbol: str, start_time: str, end_time: str) -> str:
+    params = {"period": 60, "symbol": symbol, "start_time": start_time, "end_time": end_time}
+
     def _invoke() -> str:
-        response = requests.get(
-            EDB_KLINE_URL,
-            params={
-                "period": 60,
-                "symbol": symbol,
-                "start_time": start_time,
-                "end_time": end_time,
-            },
-            timeout=_timeout_seconds(),
-        )
-        response.raise_for_status()
-        return response.text
+        response = None
+        try:
+            response = requests.get(EDB_KLINE_URL, params=params, timeout=_timeout_seconds())
+            response.raise_for_status()
+            return response.text
+        except Exception as exc:
+            _write_http_failure_evidence(params=params, response=response, error=exc)
+            raise
 
     return str(call_provider_api("shinny_edb", "md.kline", _invoke))
 

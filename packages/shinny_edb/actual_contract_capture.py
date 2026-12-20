@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import os
+from pathlib import Path
 from typing import Callable, Mapping
 from zoneinfo import ZoneInfo
 
@@ -26,6 +27,7 @@ from quotemux.infra.provider_runtime.core import call_provider_api
 
 EDB_KLINE_URL = "https://edb.shinnytech.com/md/kline"
 SHINNY_EDB_PACKAGE_VERSION = "2026.8.25"
+EVIDENCE_ROOT_ENV = "SHINNY_EDB_EVIDENCE_ROOT"
 _TIMESTAMP_CONTRACT = {
     "source_timezone": "Asia/Shanghai",
     "source_timestamp_field": "datetime_nano",
@@ -133,6 +135,41 @@ def _sha256(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
+def _write_http_failure_evidence(
+    *,
+    params: Mapping[str, object],
+    response: object | None,
+    error: Exception,
+) -> None:
+    evidence_root = os.getenv(EVIDENCE_ROOT_ENV, "").strip()
+    if not evidence_root:
+        return
+    try:
+        captured_at = datetime.now(timezone.utc)
+        directory = Path(evidence_root) / captured_at.strftime("%Y%m%dT%H%M%S%fZ")
+        directory.mkdir(parents=True, exist_ok=False)
+        raw = bytes(getattr(response, "content", b"") or b"")
+        (directory / "response.raw").write_bytes(raw)
+        headers = getattr(response, "headers", {}) or {}
+        manifest = {
+            "artifact_type": "shinny_edb_http_failure_evidence",
+            "provider": "shinny_edb",
+            "requested_url": EDB_KLINE_URL,
+            "request_params": {str(key): str(value) for key, value in params.items()},
+            "http_status": getattr(response, "status_code", None) if response is not None else None,
+            "content_type": str(headers.get("content-type", "")),
+            "response_file": "response.raw",
+            "response_sha256": _sha256(raw),
+            "failure_class": "http_403_history_unavailable" if isinstance(error, ShinnyEdbHistoryUnavailableError) else type(error).__name__,
+            "error_type": type(error).__name__,
+            "error": str(error),
+            "captured_at_utc": captured_at.isoformat(),
+        }
+        (directory / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        return
+
+
 def _minute_time(value: str, field: str) -> str:
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -167,23 +204,25 @@ def _decimal(value: object, field: str) -> Decimal:
 
 def _fetch_exact_csv(exchange: str, actual_contract: str, start_time: str, end_time: str) -> str:
     symbol = f"{exchange}.{actual_contract}"
+    params = {"period": 60, "symbol": symbol, "start_time": start_time, "end_time": end_time}
 
     def _invoke() -> str:
-        response = requests.get(
-            EDB_KLINE_URL,
-            params={"period": 60, "symbol": symbol, "start_time": start_time, "end_time": end_time},
-            timeout=_timeout_seconds(),
-        )
-        if response.status_code == 403:
-            raise ShinnyEdbHistoryUnavailableError(
-                f"shinny_edb HTTP 403 history unavailable for {symbol} {start_time}..{end_time}"
-            )
         try:
+            response = requests.get(EDB_KLINE_URL, params=params, timeout=_timeout_seconds())
+            if response.status_code == 403:
+                raise ShinnyEdbHistoryUnavailableError(
+                    f"shinny_edb HTTP 403 history unavailable for {symbol} {start_time}..{end_time}"
+                )
             response.raise_for_status()
         except requests.HTTPError as exc:
-            raise ShinnyEdbCaptureError(
+            error = ShinnyEdbCaptureError(
                 f"shinny_edb HTTP {response.status_code} for {symbol} {start_time}..{end_time}"
-            ) from exc
+            )
+            _write_http_failure_evidence(params=params, response=response, error=error)
+            raise error from exc
+        except Exception as exc:
+            _write_http_failure_evidence(params=params, response=locals().get("response"), error=exc)
+            raise
         return response.text
 
     return str(call_provider_api("shinny_edb", "futures.contract.1m.capture", _invoke))
