@@ -12,6 +12,7 @@ import pandas as pd
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_datetime_range, latest_n_rows, merge_cache_frame, read_cache_frame, write_cache_frame
 from quotemux.common import intraday_quote_cache_needs_refresh
 from quotemux.infra.common import INTRADAY_RULES, add_quote_metrics, aggregate_ohlc, build_time_bounds, format_datetime_value, normalize_index_code, normalize_stock_code
+from quotemux.stock_scope import scoped_stock_code
 from quotemux.infra.provider_runtime.core import call_provider_api
 from platform_models import IndexQuoteItem, StockQuoteItem
 
@@ -172,8 +173,9 @@ def get_current_stock_bars(codes: list[str], effective_now: str) -> CurrentStock
     bars: list[NativeCurrentStockBar] = []
     attempts: list[CurrentBarNodeAttempt] = []
     for code in codes:
-        normalized = normalize_stock_code(code)
-        if normalized == "":
+        try:
+            normalized = scoped_stock_code(code)
+        except ValueError:
             continue
         try:
             frame = _fetch_stock_intraday_frame(normalized, target_naive, target_naive, "none")
@@ -408,7 +410,10 @@ def get_stock_quotes(
         request_end_dt = datetime.now()
 
     def _load_code(code: str) -> list[StockQuoteItem]:
-        normalized_code = normalize_stock_code(code)
+        try:
+            normalized_code = scoped_stock_code(code)
+        except ValueError:
+            return []
         cache_path = build_cache_path("opentdx", ["stocks", "quotes"], {"code": normalized_code, "adjust": adjust, "source_freq": "1m" if intraday else freq})
         cache_df = read_cache_frame(cache_path)
         need_refresh = True

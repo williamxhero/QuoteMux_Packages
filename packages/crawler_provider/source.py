@@ -8,6 +8,7 @@ import duckdb
 
 from platform_models import BoardCatalogItem, BoardMemberItem, BoardQuoteItem, LimitOrderAmountItem
 from quotemux.infra.provider_config import get_provider_config_value
+from .scope import is_in_scope_a_share
 
 
 DEFAULT_WAREHOUSE_ROOT = "/data/crawler-provider/data/warehouse"
@@ -50,7 +51,7 @@ def _market_for_code(code: str) -> str:
 
 def _is_in_scope_a_share(code: str) -> bool:
     """Return whether a six-digit code is a Shanghai/Shenzhen ordinary A share."""
-    return bool(re.fullmatch(r"(?:60|68|00|30)\d{4}", str(code).strip()))
+    return is_in_scope_a_share(code)
 
 
 def _limit_side(value: object) -> str:

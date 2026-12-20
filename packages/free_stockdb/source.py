@@ -40,7 +40,7 @@ def _normalise_code(value: object) -> str:
     declared_market = next((market for suffix, market in suffix_market.items() if text.endswith(suffix)), None)
     if declared_market is not None:
         text = text[:-3]
-    if not re.fullmatch(r"(?:00|30|60|68)\d{4}", text):
+    if not re.fullmatch(r"(?:000|001|002|003|300|301|302|600|601|603|605|688)\d{3}", text):
         raise FreeStockdbError(f"invalid stock code: {value!r}")
     actual_market = "sh" if text.startswith(("60", "68")) else "sz"
     if declared_market is not None and declared_market != actual_market:

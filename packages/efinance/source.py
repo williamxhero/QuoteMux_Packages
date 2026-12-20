@@ -51,7 +51,7 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def _is_in_scope_a_share(code: str) -> bool:
-    return bool(re.fullmatch(r"(?:00|30|60|68)\d{4}", normalize_stock_code(code)))
+    return bool(re.fullmatch(r"(?:000|001|002|003|300|301|302|600|601|603|605|688)\d{3}", normalize_stock_code(code)))
 
 
 @dataclass(frozen=True)

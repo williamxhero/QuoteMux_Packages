@@ -12,7 +12,8 @@ from quotemux.common import intraday_quote_cache_needs_refresh
 from quotemux.infra.common import build_time_bounds, format_datetime_value, normalize_index_code, normalize_stock_code
 from quotemux.runtime_core.quality import calibrate_quote_units
 from quotemux.infra.provider_runtime.core import call_provider_api
-from platform_models import IndexMemberItem, IndexQuoteItem, StockQuoteItem
+from platform_models import IndexMemberItem, IndexQuoteItem, StockQuoteItem, StockTransactionItem
+from quotemux.stock_scope import scoped_stock_code
 
 import sys
 _saved_paths = [path for path in sys.path if "quotemux_packages" in path or ("packages" in path and "site-packages" not in path and "dist-packages" not in path)]
@@ -307,8 +308,9 @@ def get_current_stock_bars(codes: list[str], effective_now: str, freq: str = "1m
     attempts: list[CurrentBarNodeAttempt] = []
     bars: list[NativeCurrentStockBar] = []
     for code in codes:
-        normalized_code = normalize_stock_code(code)
-        if normalized_code == "":
+        try:
+            normalized_code = scoped_stock_code(code)
+        except ValueError:
             continue
         for server in _resolve_servers():
             server_name = f"{server[0]}:{server[1]}"
@@ -435,7 +437,10 @@ def get_stock_quotes(
     start_dt, end_dt = _resolve_time_window(trade_date, start_date, end_date, start_time, end_time, count, freq.endswith("m"))
     items: list[StockQuoteItem] = []
     for code in codes:
-        normalized_code = normalize_stock_code(code)
+        try:
+            normalized_code = scoped_stock_code(code)
+        except ValueError:
+            continue
         cache_path = build_cache_path("mootdx", ["stocks", "quotes"], {"code": normalized_code, "freq": freq})
         cache_df = read_cache_frame(cache_path)
         filtered_cache = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
@@ -447,6 +452,57 @@ def get_stock_quotes(
         filtered_df = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
         filtered_df = latest_n_rows(filtered_df, "trade_time", count)
         items.extend(_frame_to_stock_quotes(filtered_df, freq))
+    return items
+
+
+def get_stock_transactions(code: str, trade_date: str, start: int = 0, count: int = 800) -> list[StockTransactionItem]:
+    """Return one page of raw historical TDX transactions.
+
+    ``buyorsell`` is preserved exactly as returned by the source. This handler
+    does not classify unknown codes or derive any money-flow fields.
+    """
+    try:
+        normalized_code = scoped_stock_code(code)
+    except ValueError:
+        return []
+    actual_date = str(trade_date).strip().replace("-", "")
+    if len(actual_date) != 8 or not actual_date.isdigit():
+        raise ValueError("trade_date must be YYYY-MM-DD or YYYYMMDD")
+    if int(start) < 0:
+        raise ValueError("start must be non-negative")
+    page_size = int(count)
+    if page_size < 1 or page_size > 1000:
+        raise ValueError("count must be between 1 and 1000")
+
+    frame = _call_mootdx(
+        "quotes.transactions.history",
+        lambda client: client.transactions(
+            symbol=normalized_code,
+            start=int(start),
+            offset=page_size,
+            date=actual_date,
+        ),
+    )
+    if frame is None or getattr(frame, "empty", False):
+        return []
+    date_text = f"{actual_date[:4]}-{actual_date[4:6]}-{actual_date[6:8]}"
+    items: list[StockTransactionItem] = []
+    for sequence, (_, row) in enumerate(frame.iterrows(), start=int(start)):
+        raw_volume = row.get("vol")
+        if raw_volume is None or pd.isna(raw_volume):
+            raw_volume = row.get("volume")
+        raw_direction = row.get("buyorsell")
+        items.append(
+            StockTransactionItem(
+                code=normalized_code,
+                trade_date=date_text,
+                trade_time=str(row.get("time", "")),
+                sequence=sequence,
+                price=float(row["price"]) if row.get("price") is not None and pd.notna(row.get("price")) else None,
+                volume_lots=int(raw_volume) if raw_volume is not None and pd.notna(raw_volume) else None,
+                buyorsell=int(raw_direction) if raw_direction is not None and pd.notna(raw_direction) else None,
+            )
+        )
     return items
 
 

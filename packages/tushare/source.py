@@ -14,6 +14,7 @@ from quotemux.infra.provider_config import get_provider_api_key, get_provider_co
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES, intraday_quote_cache_needs_refresh
 from platform_models import AdjFactorItem, BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, BSECodeMappingItem, ExpressItem, ForecastItem, IndexCatalogItem, IndexMemberItem, IndexQuoteItem, MarketCapitalFlowItem, NameHistoryItem, ShareholderChangeItem, StockBasicInfo, StockFinancialStatementItem, StockMarginItem, StockMoneyFlowItem, StockQuoteItem, TechnicalFactorItem, TradingCalendarItem, TradingSessionItem
 from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts, stock_market_name
+from quotemux.stock_scope import stock_in_scope
 from .rate_limit import call_tushare_api
 
 import sys
@@ -1392,6 +1393,8 @@ def _canonical_snapshot_code(ts_code: object) -> str | None:
     if match is None:
         raise RuntimeError(f"Tushare daily snapshot has invalid ts_code: {ts_code!r}")
     code, suffix = match.groups()
+    if not stock_in_scope(code):
+        return None
     expected_suffix = _TUSHARE_SUFFIX_BY_MARKET.get(stock_market_name(code), "")
     if suffix != expected_suffix or code.startswith(("399", "899")):
         return None
@@ -1545,6 +1548,8 @@ def get_stock_quotes(
     request_start_dt, request_end_dt = build_time_bounds(trade_date, start_date, end_date, start_time, end_time, count, freq in INTRADAY_RULES)
     items: list[StockQuoteItem] = []
     for code in codes:
+        if not stock_in_scope(code):
+            continue
         cache_path = build_cache_path("tushare", ["stocks", "quotes"], {"code": normalize_stock_code(code), "freq": freq, "adjust": adjust})
         cache_df = read_cache_frame(cache_path)
         fetch_start_dt = request_start_dt
