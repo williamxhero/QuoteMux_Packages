@@ -15,3 +15,7 @@ provider 也支持显式配置的沪深 300 指数候选归档。将
 或包含 `indexes/000300-akshare-2016-2021/` 的候选根目录，即可读取指数自身的
 日线。该 handler 只支持 `000300` 和 `1d`，不采集成分股，manifest 中保持
 `formal_admission=false` 与 `production_write=false`。
+
+复权因子候选使用 `QUOTEMUX_HISTORICAL_ADJ_FACTOR_ROOT` 显式指定包含
+`rows.json` 和 `manifest.json` 的聚合目录。handler 会校验 rows SHA-256、沪深
+普通 A 股代码、日期唯一键和非正式准入标记，只返回归档中的候选因子。
