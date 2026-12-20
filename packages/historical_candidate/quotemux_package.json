@@ -1,0 +1,57 @@
+{
+  "package_id": "historical_candidate",
+  "version": "0.1.0",
+  "source_name": "historical-candidate-archive",
+  "display_name": "Historical Candidate Archive",
+  "description": "读取显式配置的历史候选归档，供开发和回测诊断使用。不是正式来源。",
+  "capabilities": [
+    {
+      "capability_id": "indexes.quotes.daily",
+      "support_level": "partial",
+      "handler_name": "get_index_quotes",
+      "mergeable": false,
+      "notes": "显式配置的 000300 指数历史候选归档，仅供开发和回测；不加入默认 source order，formal_admission=false。"
+    },
+    {
+      "capability_id": "stocks.indicators.money_flow.snapshot",
+      "support_level": "partial",
+      "handler_name": "get_stock_money_flow_snapshot",
+      "mergeable": false,
+      "notes": "只读取 QUOTEMUX_HISTORICAL_CANDIDATE_ROOT 下的 candidate 归档。返回的缺失字段保持 null，formal_admission=false，不得作为正式回补来源。"
+    },
+    {
+      "capability_id": "stocks.indicators.daily_basic",
+      "support_level": "partial",
+      "handler_name": "get_stock_daily_basic",
+      "mergeable": false,
+      "notes": "候选归档中的股本、换手率字段，仅供开发和回测，formal_admission=false。"
+    },
+    {
+      "capability_id": "stocks.indicators.daily_valuation",
+      "support_level": "partial",
+      "handler_name": "get_stock_daily_valuation",
+      "mergeable": false,
+      "notes": "候选归档中的市盈率、市净率和股息率字段，仅供开发和回测，缺失值保持 null。"
+    },
+    {
+      "capability_id": "stocks.indicators.daily_market_value",
+      "support_level": "partial",
+      "handler_name": "get_stock_daily_market_value",
+      "mergeable": false,
+      "notes": "候选归档中的市值字段，仅供开发和回测，formal_admission=false。"
+    }
+  ],
+  "capability_tags": ["candidate", "offline", "historical"],
+  "config_schema": [],
+  "secret_fields": [],
+  "supports_multi_instance": true,
+  "handler_targets": {
+    "get_index_quotes": "quotemux_packages.historical_candidate.source:get_index_quotes",
+    "get_stock_money_flow_snapshot": "quotemux_packages.historical_candidate.source:get_stock_money_flow_snapshot",
+    "get_stock_daily_basic": "quotemux_packages.historical_candidate.source:get_stock_daily_basic",
+    "get_stock_daily_valuation": "quotemux_packages.historical_candidate.source:get_stock_daily_valuation",
+    "get_stock_daily_market_value": "quotemux_packages.historical_candidate.source:get_stock_daily_market_value"
+  },
+  "origin": "builtin",
+  "package_root": ""
+}
