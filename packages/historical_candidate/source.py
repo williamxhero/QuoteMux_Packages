@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from platform_models import IndexQuoteItem, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockMoneyFlowItem
+from platform_models import AdjFactorItem, IndexQuoteItem, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockMoneyFlowItem
 
 _SH = ("600", "601", "603", "605", "688")
 _SZ = ("000", "001", "002", "003", "300", "301", "302")
@@ -126,6 +126,60 @@ def _iso_date(value: object) -> str:
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         return text
     raise HistoricalCandidateUnavailable(f"index candidate date must be YYYY-MM-DD or YYYYMMDD: {value!r}")
+
+
+def _adj_factor_candidate_file() -> Path:
+    raw = os.getenv("QUOTEMUX_HISTORICAL_ADJ_FACTOR_ROOT", "").strip()
+    if not raw:
+        raise HistoricalCandidateUnavailable(
+            "historical adjustment-factor provider requires QUOTEMUX_HISTORICAL_ADJ_FACTOR_ROOT"
+        )
+    root = Path(raw).expanduser()
+    if not root.is_absolute():
+        raise HistoricalCandidateUnavailable("historical adjustment-factor root must be absolute")
+    candidates = [root if root.is_file() else root / "rows.json"]
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise HistoricalCandidateUnavailable(f"adjustment-factor candidate rows file is unavailable: {candidates[0]}")
+
+
+def _load_adj_factor_rows(path: Path) -> list[dict[str, Any]]:
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    manifest_path = path.with_name("manifest.json")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable("adjustment-factor candidate manifest is invalid") from exc
+    expected_digest = manifest.get("rows_sha256") if isinstance(manifest, dict) else None
+    if isinstance(expected_digest, str) and expected_digest != digest:
+        raise HistoricalCandidateUnavailable(
+            f"adjustment-factor rows SHA-256 disagrees expected={expected_digest} actual={digest}"
+        )
+    if not isinstance(manifest, dict) or manifest.get("formal_admission") is not False:
+        raise HistoricalCandidateUnavailable("adjustment-factor candidate manifest must remain non-formal")
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable(f"adjustment-factor candidate rows JSON is invalid sha256={digest}") from exc
+    if not isinstance(payload, list):
+        raise HistoricalCandidateUnavailable(f"adjustment-factor candidate rows must be an array sha256={digest}")
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in payload:
+        if not isinstance(raw, dict):
+            raise HistoricalCandidateUnavailable(f"adjustment-factor candidate row is not an object sha256={digest}")
+        code = str(raw.get("code", ""))
+        trade_date = _iso_date(raw.get("trade_date"))
+        if not _CODE.fullmatch(code) or not any(code.startswith(prefix) for prefix in (*_SH, *_SZ)):
+            continue
+        key = (code, trade_date)
+        if key in seen:
+            raise HistoricalCandidateUnavailable(f"duplicate adjustment-factor candidate key {key} sha256={digest}")
+        seen.add(key)
+        rows.append({**raw, "trade_date": trade_date})
+    return sorted(rows, key=lambda row: (row["code"], row["trade_date"]))
 
 
 def _load_rows(path: Path, trade_date: str) -> list[dict[str, Any]]:
@@ -267,6 +321,23 @@ def get_index_quotes(
             amount=row.get("amount"),
         )
         for row in selected
+    ]
+
+
+def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -> list[AdjFactorItem]:
+    """Return explicitly configured adjustment-factor candidates for development."""
+    del base_date
+    normalized_code = str(code).strip().upper().removesuffix(".SH").removesuffix(".SZ")
+    if not _CODE.fullmatch(normalized_code) or not any(normalized_code.startswith(prefix) for prefix in (*_SH, *_SZ)):
+        return []
+    start = _iso_date(start_date) if start_date else "0000-01-01"
+    end = _iso_date(end_date) if end_date else "9999-12-31"
+    if start > end:
+        return []
+    return [
+        AdjFactorItem(code=normalized_code, trade_date=row["trade_date"].replace("-", ""), adj_factor=row.get("adj_factor"))
+        for row in _load_adj_factor_rows(_adj_factor_candidate_file())
+        if row["code"] == normalized_code and start <= row["trade_date"] <= end
     ]
 
 
