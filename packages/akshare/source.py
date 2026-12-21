@@ -2381,7 +2381,7 @@ def get_research_reports(code: str, report_date: str, start_date: str, end_date:
         return []
     items: list[ResearchReportItem] = []
     for _, row in result.iterrows():
-        report_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS)
+        report_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS, bound_code=normalized_code)
         row_date = _eastmoney_report_date_value(row.get("日期", ""))
         if not report_code or not row_date or not _date_in_window(row_date, actual_start, actual_end):
             continue
