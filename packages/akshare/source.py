@@ -1875,7 +1875,9 @@ def get_shareholder_top10(code: str, report_period: str, start_period: str, end_
 
 
 def get_hk_connect_holdings(code: str, trade_date: str, start_date: str, end_date: str) -> list[HKConnectHoldingItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return []
     actual_start, actual_end = _date_range_from_request(trade_date, start_date, end_date, 120)
     result = _call_ak("stock_hsgt_individual_em", ak.stock_hsgt_individual_em, symbol=normalized_code)
     if result is None or result.empty:
@@ -2430,14 +2432,18 @@ def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, l
 
 
 def get_surveys(code: str, survey_date: str, start_date: str, end_date: str) -> list[SurveyItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if normalized_code is None:
+        return []
     actual_start, actual_end = _date_range_from_request(survey_date, start_date, end_date, 365)
     result = _call_ak("stock_jgdy_detail_em", ak.stock_jgdy_detail_em, date=actual_start.replace("-", ""))
     if result is None or result.empty:
         return []
     items: list[SurveyItem] = []
     for _, row in result.iterrows():
-        row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+        row_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS)
+        if not row_code:
+            continue
         row_date = format_date_value(row.get("调研日期", ""))
         if normalized_code and row_code != normalized_code:
             continue
