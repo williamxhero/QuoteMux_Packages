@@ -771,8 +771,8 @@ def get_adj_factor_snapshot(trade_date: str) -> list[AdjFactorItem]:
     seen_codes: set[str] = set()
     for row in frame.to_dict("records"):
         code = _canonical_snapshot_code(row["ts_code"])
-        if code is None or not code.startswith(("0", "3", "4", "6", "8", "920")):
-            raise RuntimeError(f"Tushare adjustment-factor snapshot has non-A-share identity: {row['ts_code']!r}")
+        if code is None:
+            continue
         row_date = _exact_daily_snapshot_date(row["trade_date"])
         if row_date != actual_date:
             raise RuntimeError(f"Tushare adjustment-factor snapshot returned {row_date} for requested {actual_date} ({code})")
