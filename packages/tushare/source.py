@@ -375,6 +375,8 @@ def get_stock_name_history(code: str, start_date: str, end_date: str) -> list[Na
 
 def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -> list[AdjFactorItem]:
     del base_date
+    if not stock_in_scope(code):
+        return []
     pro = get_ts_pro()
     ts_code = stock_code_to_ts(code)
     if pro is None or ts_code == "":
@@ -976,6 +978,8 @@ def get_board_daily_money_flow_snapshot(trade_date: str, scope: str, limit: int,
 def get_market_sessions(codes: str) -> list[TradingSessionItem]:
     items: list[TradingSessionItem] = []
     for code in [normalize_stock_code(item) for item in codes.split(",") if normalize_stock_code(item)]:
+        if not stock_in_scope(code):
+            continue
         items.append(TradingSessionItem(code=code, session_name="pre_open", start_time="09:15:00", end_time="09:25:00", timezone="Asia/Shanghai"))
         items.append(TradingSessionItem(code=code, session_name="continuous", start_time="09:30:00", end_time="11:30:00", timezone="Asia/Shanghai"))
         items.append(TradingSessionItem(code=code, session_name="continuous", start_time="13:00:00", end_time="14:57:00", timezone="Asia/Shanghai"))
@@ -1767,6 +1771,9 @@ def _money_flow_frame_from_raw(frame: pd.DataFrame, view: str) -> pd.DataFrame:
     if code_column not in work.columns or "trade_date" not in work.columns:
         return pd.DataFrame()
     work["code"] = work[code_column].map(normalize_stock_code)
+    work = work[work["code"].map(stock_in_scope)].copy()
+    if work.empty:
+        return pd.DataFrame()
     work["trade_date"] = work["trade_date"].map(format_date_value)
     work["view"] = view
     for column_name in ("buy_sm_amount", "buy_md_amount", "buy_lg_amount", "buy_elg_amount", "sell_lg_amount", "sell_elg_amount", "net_mf_amount"):
@@ -1809,6 +1816,8 @@ def _money_flow_items_from_frame(frame: pd.DataFrame) -> list[StockMoneyFlowItem
 
 
 def get_stock_money_flow(code: str, trade_date: str, start_date: str, end_date: str, view: str) -> list[StockMoneyFlowItem]:
+    if not stock_in_scope(code):
+        return []
     actual_start = trade_date or start_date
     actual_end = trade_date or end_date
     if not actual_start and not actual_end:
@@ -1841,7 +1850,11 @@ def get_stock_money_flow(code: str, trade_date: str, start_date: str, end_date: 
 
 
 def get_stock_money_flow_batch(codes: str, trade_date: str, view: str) -> list[StockMoneyFlowItem]:
-    actual_codes = [normalize_stock_code(item) for item in codes.split(",") if normalize_stock_code(item)]
+    actual_codes = [
+        normalize_stock_code(item)
+        for item in codes.split(",")
+        if normalize_stock_code(item) and stock_in_scope(item)
+    ]
     actual_trade_date = format_date_value(trade_date)
     if actual_codes == [] or actual_trade_date == "":
         return []
@@ -1896,7 +1909,7 @@ def _margin_items_from_frame(frame: pd.DataFrame) -> list[StockMarginItem]:
     items: list[StockMarginItem] = []
     for _, row in frame.iterrows():
         code = normalize_stock_code(str(row["ts_code"]))
-        if code == "":
+        if code == "" or not stock_in_scope(code):
             continue
         items.append(
             StockMarginItem(
@@ -1943,7 +1956,7 @@ def _express_items_from_snapshot_frame(frame: pd.DataFrame) -> list[ExpressItem]
         code = normalize_stock_code(str(row["ts_code"]))
         report_period = format_date_value(row["end_date"]) if "end_date" in row else ""
         announce_date = format_date_value(row["ann_date"]) if "ann_date" in row else ""
-        if code == "" or report_period == "" or announce_date == "":
+        if code == "" or not stock_in_scope(code) or report_period == "" or announce_date == "":
             continue
         items.append(
             ExpressItem(
@@ -1989,7 +2002,7 @@ def _forecast_items_from_snapshot_frame(frame: pd.DataFrame) -> list[ForecastIte
         code = normalize_stock_code(str(row["ts_code"]))
         report_period = format_date_value(row["end_date"]) if "end_date" in row else ""
         announce_date = format_date_value(row["ann_date"]) if "ann_date" in row else ""
-        if code == "" or report_period == "" or announce_date == "":
+        if code == "" or not stock_in_scope(code) or report_period == "" or announce_date == "":
             continue
         items.append(
             ForecastItem(
