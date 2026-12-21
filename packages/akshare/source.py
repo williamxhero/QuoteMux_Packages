@@ -55,6 +55,12 @@ from .._stock_rows import AUCTION_CODE_FIELDS, STOCK_CODE_FIELDS, requested_stoc
 from .._stock_scope import a_stock_market_for_code, member_index_code
 
 
+def _is_in_scope_a_share(code: object) -> bool:
+    """Backward-compatible internal predicate for ordinary SH/SZ A shares."""
+    text = str(code).strip()
+    return len(text) == 6 and text.isascii() and text.isdigit() and a_stock_market_for_code(text) is not None
+
+
 DEFAULT_LOOKBACK_DAYS = 30
 AKSHARE_PERIOD_MAP = {
     "1d": "daily",
