@@ -95,6 +95,13 @@
       "handler_name": "get_stock_daily_market_value",
       "mergeable": false,
       "notes": "候选归档中的市值字段，仅供开发和回测，formal_admission=false。"
+    },
+    {
+      "capability_id": "stocks.indicators.daily_market_value_derived_candidate",
+      "support_level": "partial",
+      "handler_name": "get_stock_daily_market_value_derived_candidate",
+      "mergeable": false,
+      "notes": "使用同一 Eastmoney value-analysis 候选中的 free_share 与 close 相乘推导 free_mv，保留候选计算，不映射正式字段。"
     }
   ],
   "capability_tags": ["candidate", "offline", "historical"],
@@ -113,7 +120,8 @@
     "get_stock_pytdx_xdxr_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_pytdx_xdxr_source_native_snapshot",
     "get_stock_daily_basic": "quotemux_packages.historical_candidate.source:get_stock_daily_basic",
     "get_stock_daily_valuation": "quotemux_packages.historical_candidate.source:get_stock_daily_valuation",
-    "get_stock_daily_market_value": "quotemux_packages.historical_candidate.source:get_stock_daily_market_value"
+    "get_stock_daily_market_value": "quotemux_packages.historical_candidate.source:get_stock_daily_market_value",
+    "get_stock_daily_market_value_derived_candidate": "quotemux_packages.historical_candidate.source:get_stock_daily_market_value_derived_candidate"
   },
   "origin": "builtin",
   "package_root": ""
