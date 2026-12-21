@@ -323,6 +323,8 @@ def get_stock_name_history(code: str, start_date: str, end_date: str) -> list[Na
     pro = get_ts_pro()
     if pro is None:
         return []
+    if code and _ordinary_a_share_identity(code) is None:
+        return []
     request_kwargs: dict[str, str] = {}
     ts_code = stock_code_to_ts(code)
     if ts_code != "":
@@ -2016,6 +2018,10 @@ def _money_flow_items_from_frame(frame: pd.DataFrame) -> list[StockMoneyFlowItem
 
 
 def get_stock_money_flow(code: str, trade_date: str, start_date: str, end_date: str, view: str) -> list[StockMoneyFlowItem]:
+    identity = _ordinary_a_share_identity(code)
+    if identity is None:
+        return []
+    code = identity[0]
     actual_start = trade_date or start_date
     actual_end = trade_date or end_date
     if not actual_start and not actual_end:
@@ -2048,7 +2054,7 @@ def get_stock_money_flow(code: str, trade_date: str, start_date: str, end_date: 
 
 
 def get_stock_money_flow_batch(codes: str, trade_date: str, view: str) -> list[StockMoneyFlowItem]:
-    actual_codes = [normalize_stock_code(item) for item in codes.split(",") if normalize_stock_code(item)]
+    actual_codes = [identity[0] for item in codes.split(",") if (identity := _ordinary_a_share_identity(item)) is not None]
     actual_trade_date = format_date_value(trade_date)
     if actual_codes == [] or actual_trade_date == "":
         return []
