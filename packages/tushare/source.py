@@ -284,6 +284,7 @@ def get_stock_catalog(codes: list[str], name: str, exchange: str, list_status: s
     # 北交所改号后目录只保留新代码；以 Tushare 改号表补充旧代码终止记录。
     work = _apply_bse_code_mappings(work, get_bse_code_mappings("", "", "active"))
     work = work.drop_duplicates(subset=["code"], keep="last")
+    work = work[work["code"].map(lambda value: _ordinary_a_share_identity(value) is not None)].copy()
     normalized_codes = [normalize_stock_code(code) for code in codes if normalize_stock_code(code)]
     if normalized_codes:
         work = work[work["code"].isin(normalized_codes)]
@@ -357,9 +358,10 @@ def get_stock_name_history(code: str, start_date: str, end_date: str) -> list[Na
             work[column] = ""
     items: list[NameHistoryItem] = []
     for _, row in work.sort_values("start_date").iterrows():
-        normalized = normalize_stock_code(str(row["ts_code"]))
-        if normalized == "":
+        identity = _ordinary_a_share_identity(row["ts_code"])
+        if identity is None:
             continue
+        normalized = identity[0]
         items.append(
             NameHistoryItem(
                 code=normalized,
@@ -1096,7 +1098,12 @@ def get_board_daily_money_flow_snapshot(trade_date: str, scope: str, limit: int,
 
 def get_market_sessions(codes: str) -> list[TradingSessionItem]:
     items: list[TradingSessionItem] = []
-    for code in dict.fromkeys(requested_stock_codes(codes) or ()):
+    valid_codes = []
+    for raw_code in str(codes or "").split(","):
+        identity = _ordinary_a_share_identity(raw_code)
+        if identity is not None:
+            valid_codes.append(identity[0])
+    for code in dict.fromkeys(valid_codes):
         items.append(TradingSessionItem(code=code, session_name="pre_open", start_time="09:15:00", end_time="09:25:00", timezone="Asia/Shanghai"))
         items.append(TradingSessionItem(code=code, session_name="continuous", start_time="09:30:00", end_time="11:30:00", timezone="Asia/Shanghai"))
         items.append(TradingSessionItem(code=code, session_name="continuous", start_time="13:00:00", end_time="14:57:00", timezone="Asia/Shanghai"))
@@ -1963,7 +1970,10 @@ def _money_flow_frame_from_raw(frame: pd.DataFrame, view: str) -> pd.DataFrame:
     code_column = "ts_code" if "ts_code" in work.columns else "code"
     if code_column not in work.columns or "trade_date" not in work.columns:
         return pd.DataFrame()
-    work["code"] = work[code_column].map(normalize_stock_code)
+    work["code"] = work[code_column].map(
+        lambda value: (_ordinary_a_share_identity(value) or ("", ""))[0]
+    )
+    work = work[work["code"] != ""].copy()
     work["trade_date"] = work["trade_date"].map(format_date_value)
     work["view"] = view
     for column_name in ("buy_sm_amount", "buy_md_amount", "buy_lg_amount", "buy_elg_amount", "sell_lg_amount", "sell_elg_amount", "net_mf_amount"):
@@ -2092,9 +2102,10 @@ def _margin_items_from_frame(frame: pd.DataFrame) -> list[StockMarginItem]:
         return []
     items: list[StockMarginItem] = []
     for _, row in frame.iterrows():
-        code = normalize_stock_code(str(row["ts_code"]))
-        if code == "":
+        identity = _ordinary_a_share_identity(row["ts_code"])
+        if identity is None:
             continue
+        code = identity[0]
         items.append(
             StockMarginItem(
                 code=code,
@@ -2137,7 +2148,8 @@ def _express_items_from_snapshot_frame(frame: pd.DataFrame) -> list[ExpressItem]
         return []
     items: list[ExpressItem] = []
     for _, row in frame.iterrows():
-        code = normalize_stock_code(str(row["ts_code"]))
+        identity = _ordinary_a_share_identity(row["ts_code"])
+        code = identity[0] if identity is not None else ""
         report_period = format_date_value(row["end_date"]) if "end_date" in row else ""
         announce_date = format_date_value(row["ann_date"]) if "ann_date" in row else ""
         if code == "" or report_period == "" or announce_date == "":
@@ -2183,7 +2195,8 @@ def _forecast_items_from_snapshot_frame(frame: pd.DataFrame) -> list[ForecastIte
         return []
     items: list[ForecastItem] = []
     for _, row in frame.iterrows():
-        code = normalize_stock_code(str(row["ts_code"]))
+        identity = _ordinary_a_share_identity(row["ts_code"])
+        code = identity[0] if identity is not None else ""
         report_period = format_date_value(row["end_date"]) if "end_date" in row else ""
         announce_date = format_date_value(row["ann_date"]) if "ann_date" in row else ""
         if code == "" or report_period == "" or announce_date == "":
@@ -2660,6 +2673,8 @@ def get_stock_financial_statements(
         end_value = start_value
     items: list[StockFinancialStatementItem] = []
     for code in codes:
+        if _ordinary_a_share_identity(code) is None:
+            continue
         cache_path = build_cache_path("tushare", ["stocks", "finance", "statements"], {"code": normalize_stock_code(code), "report_type": report_type})
         cache_df = read_cache_frame(cache_path)
         missing_ranges = plan_missing_ranges(cache_df, "report_period", start_value, end_value, "quarter")
