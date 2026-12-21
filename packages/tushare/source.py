@@ -272,6 +272,15 @@ def get_stock_catalog(codes: list[str], name: str, exchange: str, list_status: s
     # 北交所改号后目录只保留新代码；以 Tushare 改号表补充旧代码终止记录。
     work = _apply_bse_code_mappings(work, get_bse_code_mappings("", "", "active"))
     work = work.drop_duplicates(subset=["code"], keep="last")
+    # The catalog is consumed by ordinary A-share readers.  Filter after the
+    # mapping step so legacy BSE rows introduced by the mapping table cannot
+    # leak into the public catalog.
+    work = work[
+        work.apply(
+            lambda row: stock_in_scope(str(row["code"]), str(row["exchange"])),
+            axis=1,
+        )
+    ].copy()
     normalized_codes = [normalize_stock_code(code) for code in codes if normalize_stock_code(code)]
     if normalized_codes:
         work = work[work["code"].isin(normalized_codes)]
@@ -307,6 +316,8 @@ def get_stock_basic(code: str) -> StockBasicInfo | None:
 
 
 def get_stock_name_history(code: str, start_date: str, end_date: str) -> list[NameHistoryItem]:
+    if code and not stock_in_scope(code):
+        return []
     pro = get_ts_pro()
     if pro is None:
         return []
@@ -345,6 +356,8 @@ def get_stock_name_history(code: str, start_date: str, end_date: str) -> list[Na
             work[column] = ""
     items: list[NameHistoryItem] = []
     for _, row in work.sort_values("start_date").iterrows():
+        if not stock_in_scope(str(row["ts_code"])):
+            continue
         normalized = normalize_stock_code(str(row["ts_code"]))
         if normalized == "":
             continue
