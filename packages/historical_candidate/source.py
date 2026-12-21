@@ -18,6 +18,7 @@ from platform_models import (
     StockMoneyFlowItem,
     StockMoneyFlowSourceNativeItem,
     StockDividendSourceNativeItem,
+    StockVolumeRatioSourceNativeItem,
     StockPytdxFinanceInfoItem,
     StockPytdxXdxrItem,
     StockQuoteItem,
@@ -82,6 +83,26 @@ def _dividend_candidate_file() -> Path:
     candidates = sorted(root.glob("observations-*.json"))
     if not candidates:
         raise HistoricalCandidateUnavailable(f"dividend candidate aggregate is unavailable: {root}")
+    return candidates[-1]
+
+
+def _volume_ratio_candidate_file() -> Path:
+    raw = os.getenv("QUOTEMUX_HISTORICAL_VOLUME_RATIO_CANDIDATE_ROOT", "").strip()
+    if not raw:
+        raise HistoricalCandidateUnavailable(
+            "historical volume-ratio candidate provider requires QUOTEMUX_HISTORICAL_VOLUME_RATIO_CANDIDATE_ROOT"
+        )
+    root = Path(raw).expanduser()
+    if not root.is_absolute():
+        raise HistoricalCandidateUnavailable("QUOTEMUX_HISTORICAL_VOLUME_RATIO_CANDIDATE_ROOT must be absolute")
+    if root.is_file():
+        return root
+    candidates = sorted(root.glob("observations-*.json"))
+    if not candidates:
+        path = root / "rows.json"
+        if path.is_file():
+            return path
+        raise HistoricalCandidateUnavailable(f"volume-ratio candidate archive is unavailable: {root}")
     return candidates[-1]
 
 
@@ -686,6 +707,48 @@ def get_stock_dividend_source_native_snapshot(
                     status=str(row.get(status_field) or "missing"),
                 )
             )
+    return sorted(result, key=lambda item: (item.code, item.source))
+
+
+def get_stock_volume_ratio_source_native_snapshot(
+    trade_date: str, view: str = "main"
+) -> list[StockVolumeRatioSourceNativeItem]:
+    """Return source-specific volume-ratio candidates from a dated archive."""
+    del view
+    path = _volume_ratio_candidate_file()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable("volume-ratio candidate archive is invalid") from exc
+    if not isinstance(payload, list):
+        raise HistoricalCandidateUnavailable("volume-ratio candidate archive must be an array")
+    result: list[StockVolumeRatioSourceNativeItem] = []
+    for row in payload:
+        if not isinstance(row, dict):
+            raise HistoricalCandidateUnavailable("volume-ratio candidate row is not an object")
+        market, code = str(row.get("market", "")).upper(), str(row.get("code", ""))
+        if not _in_scope(market, code) or row.get("trade_date") != trade_date:
+            raise HistoricalCandidateUnavailable(f"volume-ratio candidate row is outside SH/SZ scope: {market}.{code}")
+        if row.get("formal_admission") is not False or row.get("production_write") is not False:
+            raise HistoricalCandidateUnavailable("volume-ratio candidate archive must remain non-formal and production-free")
+        # Keep compatibility with both the original probe archive and the
+        # normalized candidate contract used by the source-native reader.
+        value = row.get("volume_ratio_candidate", row.get("candidate_value"))
+        if value is not None and not _finite_nonnegative(value):
+            raise HistoricalCandidateUnavailable(f"invalid volume-ratio candidate value: {code}")
+        lookback_days = row.get("lookback_days")
+        if isinstance(lookback_days, bool) or not isinstance(lookback_days, int) or lookback_days < 1:
+            raise HistoricalCandidateUnavailable(f"invalid volume-ratio lookback_days: {code}")
+        result.append(
+            StockVolumeRatioSourceNativeItem(
+                code=code,
+                trade_date=trade_date,
+                source=str(row.get("source") or "sina_daily_jsonp"),
+                candidate_value=float(value) if value is not None else None,
+                lookback_days=lookback_days,
+                status=str(row.get("status") or ("candidate" if value is not None else "missing")),
+            )
+        )
     return sorted(result, key=lambda item: (item.code, item.source))
 
 
