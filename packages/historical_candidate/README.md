@@ -10,6 +10,8 @@
 
 `stocks.indicators.daily_market_value_derived_candidate` 使用同一 Eastmoney value-analysis 记录中的 `free_share`（股）与 `close`（元/股）相乘推导 `free_mv`（元）。这是显式候选计算，原始字段和公式均保留，不能当作正式市场值事实。
 
+`stocks.indicators.daily_valuation_pytdx_derived_candidate` 仅对 `updated_on_or_before_target=true` 的 PyTDX finance-info 记录计算 `ps=total_mv/zhuyingshouru` 和 `pcf=total_mv/jingyingxianjinliu`。PyTDX 财务字段单位按原始返回保留，不做单位归一化。原始财务字段、更新时间和计算公式保留，结果只属于候选估值。
+
 `stocks.finance.pytdx_finance_info_source_native` 和 `stocks.corporate_actions.pytdx_xdxr_source_native` 分别读取 `QUOTEMUX_HISTORICAL_PYTDX_FINANCE_INFO_ROOT` 与 `QUOTEMUX_HISTORICAL_PYTDX_XDXR_ROOT` 下的 PyTDX 原始候选。前者保留 `raw_finance_info`、更新时间和目标日前标志，后者保留截至目标日的 `tdx_*` 股本字段、事件数量和原始单位提示。两者只供开发、诊断和回测，不映射正式财务或股本事实。
 
 ## 开发环境用法

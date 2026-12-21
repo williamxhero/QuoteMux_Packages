@@ -102,6 +102,13 @@
       "handler_name": "get_stock_daily_market_value_derived_candidate",
       "mergeable": false,
       "notes": "使用同一 Eastmoney value-analysis 候选中的 free_share 与 close 相乘推导 free_mv，保留候选计算，不映射正式字段。"
+    },
+    {
+      "capability_id": "stocks.indicators.daily_valuation_pytdx_derived_candidate",
+      "support_level": "partial",
+      "handler_name": "get_stock_daily_valuation_pytdx_derived_candidate",
+      "mergeable": false,
+      "notes": "仅使用目标日前 PyTDX finance-info 的主营收入与经营现金流，结合目标日总市值推导 ps/pcf，保留候选计算，不映射正式估值字段。"
     }
   ],
   "capability_tags": ["candidate", "offline", "historical"],
@@ -120,6 +127,7 @@
     "get_stock_pytdx_xdxr_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_pytdx_xdxr_source_native_snapshot",
     "get_stock_daily_basic": "quotemux_packages.historical_candidate.source:get_stock_daily_basic",
     "get_stock_daily_valuation": "quotemux_packages.historical_candidate.source:get_stock_daily_valuation",
+    "get_stock_daily_valuation_pytdx_derived_candidate": "quotemux_packages.historical_candidate.source:get_stock_daily_valuation_pytdx_derived_candidate",
     "get_stock_daily_market_value": "quotemux_packages.historical_candidate.source:get_stock_daily_market_value",
     "get_stock_daily_market_value_derived_candidate": "quotemux_packages.historical_candidate.source:get_stock_daily_market_value_derived_candidate"
   },
