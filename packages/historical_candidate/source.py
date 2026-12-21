@@ -428,6 +428,64 @@ def _transaction_candidate_file() -> Path:
     return path
 
 
+def _transaction_direction_summary_file() -> Path:
+    raw = os.getenv("QUOTEMUX_HISTORICAL_TDX_DIRECTION_SUMMARY_ROOT", "").strip()
+    if not raw:
+        raise HistoricalCandidateUnavailable(
+            "TDX direction summary provider requires QUOTEMUX_HISTORICAL_TDX_DIRECTION_SUMMARY_ROOT"
+        )
+    root = Path(raw).expanduser()
+    if not root.is_absolute():
+        raise HistoricalCandidateUnavailable("TDX direction summary root must be absolute")
+    path = root if root.is_file() else root / "rows.json"
+    if not path.is_file():
+        raise HistoricalCandidateUnavailable(f"TDX direction summary rows file is unavailable: {path}")
+    return path
+
+
+def _load_transaction_direction_summary_rows(path: Path, trade_date: str) -> list[dict[str, Any]]:
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    try:
+        manifest = json.loads(path.with_name("manifest.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable("TDX direction summary manifest is invalid") from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("formal_admission") is not False
+        or manifest.get("production_write") is not False
+        or manifest.get("rows_sha256") != digest
+    ):
+        raise HistoricalCandidateUnavailable("TDX direction summary manifest is non-formal or hash-mismatched")
+    if _iso_date(manifest.get("trade_date")) != trade_date:
+        return []
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoricalCandidateUnavailable("TDX direction summary rows JSON is invalid") from exc
+    if not isinstance(payload, list):
+        raise HistoricalCandidateUnavailable("TDX direction summary rows must be an array")
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for raw in payload:
+        if not isinstance(raw, dict):
+            raise HistoricalCandidateUnavailable("TDX direction summary row is not an object")
+        market = str(raw.get("market", "")).upper()
+        code = str(raw.get("code", ""))
+        row_date = _iso_date(raw.get("trade_date"))
+        if market not in {"SHSE", "SZSE"} or not _CODE.fullmatch(code) or not _in_scope(market, code) or row_date != trade_date:
+            raise HistoricalCandidateUnavailable(f"TDX direction summary row is outside SH/SZ scope: {market}.{code}")
+        key = (market, code, row_date)
+        if key in seen:
+            raise HistoricalCandidateUnavailable(f"duplicate TDX direction summary key: {key}")
+        seen.add(key)
+        counts = raw.get("buyorsell_raw_counts")
+        if not isinstance(counts, dict):
+            raise HistoricalCandidateUnavailable(f"TDX direction summary counts are invalid: {code}")
+        rows.append(dict(raw))
+    return sorted(rows, key=lambda row: (str(row["market"]), str(row["code"])))
+
+
 def _load_transaction_rows(path: Path, trade_date: str) -> list[dict[str, Any]]:
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
@@ -1051,6 +1109,16 @@ def get_stock_transactions(code: str, trade_date: str, start: int = 0, count: in
         )
         for row in selected
     ]
+
+
+def get_stock_transaction_direction_summary(trade_date: str, code: str = "") -> list[dict[str, Any]]:
+    """Read aggregate TDX direction observations without mapping formal flow fields."""
+    actual_date = _iso_date(trade_date)
+    requested = str(code).strip().upper().removesuffix(".SH").removesuffix(".SZ")
+    if requested and (not _CODE.fullmatch(requested) or not any(requested.startswith(prefix) for prefix in (*_SH, *_SZ))):
+        return []
+    rows = _load_transaction_direction_summary_rows(_transaction_direction_summary_file(), actual_date)
+    return [row for row in rows if not requested or row["code"] == requested]
 
 
 def get_stock_quotes(
