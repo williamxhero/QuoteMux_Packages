@@ -1403,7 +1403,7 @@ def get_hot_money_details(trade_date: str, start_date: str, end_date: str, name:
         for _, detail_row in detail_frame.iterrows():
             stock_name = str(detail_row.get("名称", ""))
             stock_code = normalize_stock_code(str(detail_row.get("代码", "")))
-            if stock_name != "" and stock_code != "":
+            if stock_name != "" and _is_in_scope_a_share(stock_code):
                 stock_code_by_name[stock_name] = stock_code
     work = active_frame.copy()
     if "上榜日" in work.columns:
@@ -1446,6 +1446,8 @@ def get_hot_money_details(trade_date: str, start_date: str, end_date: str, name:
             if name and name not in department_name:
                 continue
             row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+            if not _is_in_scope_a_share(row_code):
+                continue
             key = (row_date, department_name, row_code)
             if key in seen:
                 continue
@@ -1607,6 +1609,8 @@ def _market_news_events(trade_date: str, limit: int, include_content_text: bool)
 def _stock_news_events(trade_date: str, stock_code: str, limit: int, include_content_text: bool) -> list[NewsEventItem]:
     actual_trade_date = format_date_value(trade_date)
     normalized_code = normalize_stock_code(stock_code)
+    if not _is_in_scope_a_share(normalized_code):
+        return []
     result = _call_ak("stock_news_em", ak.stock_news_em, symbol=normalized_code)
     if result is None or result.empty:
         return []
@@ -1821,6 +1825,8 @@ def get_shareholder_top10(code: str, report_period: str, start_period: str, end_
 
 def get_hk_connect_holdings(code: str, trade_date: str, start_date: str, end_date: str) -> list[HKConnectHoldingItem]:
     normalized_code = normalize_stock_code(code)
+    if not _is_in_scope_a_share(normalized_code):
+        return []
     actual_start, actual_end = _date_range_from_request(trade_date, start_date, end_date, 120)
     result = _call_ak("stock_hsgt_individual_em", ak.stock_hsgt_individual_em, symbol=normalized_code)
     if result is None or result.empty:
@@ -2363,6 +2369,9 @@ def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, l
         row_date = _eastmoney_report_date_value(row.get("publishDate", ""))
         if not _date_in_window(row_date, actual_start, actual_end):
             continue
+        row_code = normalize_stock_code(str(row.get("stockCode", "")))
+        if not _is_in_scope_a_share(row_code):
+            continue
         institution = _text_value(row.get("orgSName", ""))
         if institution == "":
             institution = _text_value(row.get("orgName", ""))
@@ -2375,7 +2384,7 @@ def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, l
         items.append(
             RankingResearchReportItem(
                 trade_date=row_date,
-                code=normalize_stock_code(str(row.get("stockCode", ""))),
+                code=row_code,
                 name=_text_value(row.get("stockName", "")),
                 institution=institution,
                 rating=rating,
@@ -2398,6 +2407,8 @@ def get_surveys(code: str, survey_date: str, start_date: str, end_date: str) -> 
     for _, row in result.iterrows():
         row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
         row_date = format_date_value(row.get("调研日期", ""))
+        if not _is_in_scope_a_share(row_code):
+            continue
         if normalized_code and row_code != normalized_code:
             continue
         if not _date_in_window(row_date, actual_start, actual_end):
