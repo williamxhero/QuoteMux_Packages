@@ -44,4 +44,12 @@ TDX 日线候选使用 `QUOTEMUX_HISTORICAL_DAILY_CANDIDATE_ROOT` 显式指定�
 源值，调用者需自行决定研究口径。当前已有的 TDX 采集归档是嵌套的按证券记录，
 需先转换成该 handler 的扁平 contract，不能直接当作扁平 rows 读取。
 
+TDX 方向汇总候选使用 `QUOTEMUX_HISTORICAL_TDX_DIRECTION_SUMMARY_ROOT` 显式指定
+`tdxpy-history-transactions-direction-summary/` 目录。直接调用
+`get_stock_transaction_direction_summary(trade_date, code="")` 可读取逐证券汇总，保留
+`buyorsell_raw_counts`、代码 0/1/2 的名义买卖/中性金额以及 5/8 等未分类金额。
+金额字段继续保留原始 `*_assuming_vol_lots` 名称，未分类金额不丢弃，也不映射
+`active_buy_amount`。该读取器只验证候选 manifest、SHA-256、日期和沪深普通 A 股范围，
+没有正式 capability，避免把未确认方向语义加入公共 source order。
+
 Sina 15 分钟候选使用 `QUOTEMUX_HISTORICAL_INTRADAY_CANDIDATE_ROOT` 显式指定包含 `rows.json` 和 `manifest.json` 的归档。`get_stock_quotes(..., freq="15m", ...)` 会校验来源哈希、目标日期、OHLCV、沪深普通 A 股范围和非正式准入标记。它只读取 15 分钟数据，不宣称提供 1 分钟数据，也不加入默认 source order。
