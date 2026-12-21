@@ -810,7 +810,7 @@ def get_industry_member_history(board_code: str, start_date: str, end_date: str)
         code = normalize_stock_code(str(row.get("con_code", "")))
         in_date = format_date_value(row.get("in_date"))
         out_date = format_date_value(row.get("out_date"))
-        if code == "":
+        if code == "" or not stock_in_scope(code):
             continue
         overlaps_window = (end_text == "" or in_date == "" or in_date <= end_text) and (out_date == "" or start_text == "" or out_date >= start_text)
         if not overlaps_window:
@@ -2377,6 +2377,8 @@ def get_stock_financial_statements(
         end_value = start_value
     items: list[StockFinancialStatementItem] = []
     for code in codes:
+        if not stock_in_scope(code):
+            continue
         cache_path = build_cache_path("tushare", ["stocks", "finance", "statements"], {"code": normalize_stock_code(code), "report_type": report_type})
         cache_df = read_cache_frame(cache_path)
         missing_ranges = plan_missing_ranges(cache_df, "report_period", start_value, end_value, "quarter")
