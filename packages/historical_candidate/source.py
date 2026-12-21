@@ -869,6 +869,35 @@ def get_stock_daily_market_value(code: str, codes: str, trade_date: str, start_d
     ]
 
 
+def get_stock_daily_market_value_derived_candidate(
+    code: str, codes: str, trade_date: str, start_date: str, end_date: str
+) -> list[StockDailyMarketValueItem]:
+    """Derive free market value from one preserved Eastmoney candidate source.
+
+    The source archive carries free-float shares and close price in the same
+    Eastmoney value-analysis observation. The multiplication is retained as a
+    candidate calculation and is not merged into the formal market-value row.
+    """
+    result: list[StockDailyMarketValueItem] = []
+    for row in _indicator_rows(code, codes, trade_date, start_date, end_date):
+        sources = row.get("candidate_sources")
+        source_row = sources.get("eastmoney_valueanalysis_archive") if isinstance(sources, dict) else None
+        if not isinstance(source_row, dict):
+            raise HistoricalCandidateUnavailable(f"Eastmoney value-analysis source is missing: {row['code']}")
+        free_share = source_row.get("free_share")
+        close = source_row.get("close")
+        if not _finite_nonnegative(free_share) or not _finite_nonnegative(close):
+            raise HistoricalCandidateUnavailable(f"Eastmoney free market-value inputs are invalid: {row['code']}")
+        result.append(
+            StockDailyMarketValueItem(
+                code=str(row["code"]),
+                trade_date=str(row.get("trade_date") or trade_date or start_date or end_date),
+                free_mv=float(free_share) * float(close),
+            )
+        )
+    return result
+
+
 def get_stock_transactions(code: str, trade_date: str, start: int = 0, count: int = 800) -> list[StockTransactionItem]:
     """Read source-native TDX transaction candidates without classifying direction."""
     raw_code = str(code).strip().upper()

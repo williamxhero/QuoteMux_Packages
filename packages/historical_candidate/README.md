@@ -8,6 +8,8 @@
 
 `stocks.indicators.dividend_source_native` 读取 `QUOTEMUX_HISTORICAL_DIVIDEND_CANDIDATE_ROOT` 指向的最新股息候选聚合，逐证券返回 Eastmoney、Sina HTML 和 Yahoo Chart 的 source-specific 候选值及状态。结果保留原始来源字段，不映射正式估值字段。
 
+`stocks.indicators.daily_market_value_derived_candidate` 使用同一 Eastmoney value-analysis 记录中的 `free_share`（股）与 `close`（元/股）相乘推导 `free_mv`（元）。这是显式候选计算，原始字段和公式均保留，不能当作正式市场值事实。
+
 `stocks.finance.pytdx_finance_info_source_native` 和 `stocks.corporate_actions.pytdx_xdxr_source_native` 分别读取 `QUOTEMUX_HISTORICAL_PYTDX_FINANCE_INFO_ROOT` 与 `QUOTEMUX_HISTORICAL_PYTDX_XDXR_ROOT` 下的 PyTDX 原始候选。前者保留 `raw_finance_info`、更新时间和目标日前标志，后者保留截至目标日的 `tdx_*` 股本字段、事件数量和原始单位提示。两者只供开发、诊断和回测，不映射正式财务或股本事实。
 
 ## 开发环境用法
