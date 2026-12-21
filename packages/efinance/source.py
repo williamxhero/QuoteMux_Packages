@@ -407,6 +407,8 @@ def get_stock_quotes(
     items: list[StockQuoteItem] = []
     for code in codes:
         normalized_code = normalize_stock_code(code)
+        if not _is_in_scope_a_share(normalized_code):
+            continue
         cache_path = build_cache_path("efinance", ["stocks", "quotes"], {"code": normalized_code, "freq": freq, "adjust": adjust})
         cache_df = read_cache_frame(cache_path)
         filtered_cache = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
@@ -542,7 +544,7 @@ def get_dragon_tiger(trade_date: str, start_date: str, end_date: str, code: str,
     items: list[DragonTigerItem] = []
     for _, row in result.iterrows():
         row_code = normalize_stock_code(str(row.get("股票代码", "")))
-        if normalized_code and row_code != normalized_code:
+        if not _is_in_scope_a_share(row_code) or (normalized_code and row_code != normalized_code):
             continue
         items.append(
             DragonTigerItem(
@@ -570,7 +572,7 @@ def get_shareholder_count(code: str, trade_date: str, start_date: str, end_date:
             continue
         for _, row in result.iterrows():
             row_code = normalize_stock_code(str(row.get("股票代码", "")))
-            if normalized_code and row_code != normalized_code:
+            if not _is_in_scope_a_share(row_code) or (normalized_code and row_code != normalized_code):
                 continue
             items.append(
                 ShareholderCountItem(
@@ -599,7 +601,7 @@ def get_express(code: str, report_period: str, start_period: str, end_period: st
             continue
         for _, row in result.iterrows():
             row_code = normalize_stock_code(str(row.get("股票代码", "")))
-            if normalized_code and row_code != normalized_code:
+            if not _is_in_scope_a_share(row_code) or (normalized_code and row_code != normalized_code):
                 continue
             items.append(
                 ExpressItem(
@@ -629,7 +631,7 @@ def get_stock_finance_indicators(code: str, codes: str, report_period: str, star
             continue
         for _, row in result.iterrows():
             row_code = normalize_stock_code(str(row.get("股票代码", "")))
-            if request_codes and row_code not in request_codes:
+            if not _is_in_scope_a_share(row_code) or (request_codes and row_code not in request_codes):
                 continue
             items.append(
                 StockFinanceIndicatorItem(
