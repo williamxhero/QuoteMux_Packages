@@ -1,7 +1,9 @@
 # free-stockdb source package
 
 This package is deliberately bounded to `stocks.quotes.daily` with explicit
-stock codes and one exact historical date. It calls the local HTTP endpoint:
+ordinary Shanghai/Shenzhen A-share codes and one exact historical date. B
+shares, Hong Kong stocks, and Beijing Stock Exchange stocks are rejected
+before the local HTTP endpoint is called:
 
 `GET http://HOST:PORT/?cmd=get&t=日k:CODE:YYYYMMDD`
 
