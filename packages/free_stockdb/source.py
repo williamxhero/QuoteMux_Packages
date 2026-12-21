@@ -105,7 +105,9 @@ def _row_from_payload(payload: Any) -> dict[str, Any] | None:
         # a one-element data/result container; accept those without broadening
         # the query beyond one exact key.
         for key in ("data", "result", "value"):
-            if key in payload and isinstance(payload[key], (dict, list)):
+            if key in payload:
+                if not isinstance(payload[key], (dict, list)):
+                    raise FreeStockdbError("free-stockdb exact-key response has an unexpected shape")
                 return _row_from_payload(payload[key])
         return {str(key): value for key, value in payload.items()}
     if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], dict):
