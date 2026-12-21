@@ -3,14 +3,14 @@
   "version": "0.1.0",
   "source_name": "free_stockdb",
   "display_name": "free-stockdb",
-  "description": "通过本地 free-stockdb MessagePack HTTP API 提供显式历史股票日线。",
+  "description": "通过本地 free-stockdb MessagePack HTTP API 提供沪深普通 A 股显式历史日线。",
   "capabilities": [
     {
       "capability_id": "stocks.quotes.daily",
       "support_level": "native",
       "handler_name": "get_stock_quotes",
       "mergeable": true,
-      "notes": "仅支持显式代码与单个精确历史日期；缺失键返回空结果。"
+      "notes": "仅支持沪深普通 A 股显式代码与单个精确历史日期；B 股、港股和北交所代码在请求前拒绝；缺失键返回空结果。"
     }
   ],
   "capability_tags": ["provider", "http", "local", "free"],
