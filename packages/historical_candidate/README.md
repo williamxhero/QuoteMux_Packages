@@ -8,6 +8,8 @@
 
 `stocks.indicators.dividend_source_native` 读取 `QUOTEMUX_HISTORICAL_DIVIDEND_CANDIDATE_ROOT` 指向的最新股息候选聚合，逐证券返回 Eastmoney、Sina HTML 和 Yahoo Chart 的 source-specific 候选值及状态。结果保留原始来源字段，不映射正式估值字段。
 
+`stocks.indicators.volume_ratio_source_native` 读取 `QUOTEMUX_HISTORICAL_VOLUME_RATIO_CANDIDATE_ROOT` 下的 Sina 日线窗口候选，返回 `volume_ratio_candidate`、`lookback_days`、来源和状态。结果保留候选计算，不映射正式 `volume_ratio`。
+
 `stocks.indicators.daily_market_value_derived_candidate` 使用同一 Eastmoney value-analysis 记录中的 `free_share`（股）与 `close`（元/股）相乘推导 `free_mv`（元）。这是显式候选计算，原始字段和公式均保留，不能当作正式市场值事实。
 
 `stocks.indicators.daily_valuation_pytdx_derived_candidate` 仅对 `updated_on_or_before_target=true` 的 PyTDX finance-info 记录计算 `ps=total_mv/zhuyingshouru` 和 `pcf=total_mv/jingyingxianjinliu`。PyTDX 财务字段单位按原始返回保留，不做单位归一化。原始财务字段、更新时间和计算公式保留，结果只属于候选估值。
