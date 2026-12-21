@@ -33,9 +33,12 @@ provider 也支持显式配置的沪深 300 指数候选归档。将
 普通 A 股代码、日期唯一键和非正式准入标记，只返回归档中的候选因子。
 
 TDX 日线候选使用 `QUOTEMUX_HISTORICAL_DAILY_CANDIDATE_ROOT` 显式指定包含
-`rows.json` 和 `manifest.json` 的目录。`get_stock_quotes` 只支持精确交易日的
-`1d` 未复权请求，校验原始 rows SHA、交易日、唯一键、OHLC 边界和沪深普通 A
-股范围。它只服务离线开发和回测，不加入默认 source order，也不写正式事实。
+`rows.json` 和 `manifest.json` 的单日目录，或包含 `YYYYMMDD/rows.json`
+子目录的多日批次目录。`get_stock_quotes` 支持精确 `trade_date`，也支持没有
+`trade_date` 时按 `start_date`/`end_date` 读取批次中的多日 `1d` 未复权数据。
+每个日期都校验 rows SHA、交易日、唯一键、OHLC 边界和沪深普通 A 股范围。缺少
+批次日期时保留为空结果，由调用方报告覆盖缺口。它只服务离线开发和回测，不加入
+默认 source order，也不写正式事实。
 
 逐笔候选使用 `QUOTEMUX_HISTORICAL_TRANSACTION_ROOT` 显式指定扁平
 `rows.json` 和 `manifest.json`。`get_stock_transactions` 支持按证券、交易日和

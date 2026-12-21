@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -140,7 +141,7 @@ def _load_pytdx_rows(path: Path, manifest_name: str, digest_field: str = "rows_s
     return payload
 
 
-def _daily_candidate_file() -> Path:
+def _daily_candidate_root() -> Path:
     raw = os.getenv("QUOTEMUX_HISTORICAL_DAILY_CANDIDATE_ROOT", "").strip()
     if not raw:
         raise HistoricalCandidateUnavailable(
@@ -149,10 +150,33 @@ def _daily_candidate_file() -> Path:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable("QUOTEMUX_HISTORICAL_DAILY_CANDIDATE_ROOT must be absolute")
+    return root
+
+
+def _daily_candidate_file() -> Path:
+    root = _daily_candidate_root()
     path = root if root.is_file() else root / "rows.json"
     if not path.is_file():
         raise HistoricalCandidateUnavailable(f"daily candidate rows file is unavailable: {path}")
     return path
+
+
+def _daily_candidate_file_for_date(trade_date: str) -> Path | None:
+    """Resolve either a single-date archive or a date-partitioned batch root."""
+    root = _daily_candidate_root()
+    if root.is_file():
+        return root
+    single = root / "rows.json"
+    if single.is_file():
+        return single
+    normalized = _iso_date(trade_date)
+    if not normalized:
+        return None
+    for directory_name in (normalized, normalized.replace("-", "")):
+        path = root / directory_name / "rows.json"
+        if path.is_file():
+            return path
+    return None
 
 
 def _intraday_candidate_file() -> Path:
@@ -1167,24 +1191,37 @@ def get_stock_quotes(
     requested_date = _iso_date(trade_date or start_date or end_date)
     if not requested_date:
         return []
-    if trade_date and start_date and _iso_date(start_date) != requested_date:
-        raise HistoricalCandidateUnavailable("historical daily candidate accepts one exact trade date only")
-    if trade_date and end_date and _iso_date(end_date) != requested_date:
-        raise HistoricalCandidateUnavailable("historical daily candidate accepts one exact trade date only")
-    if start_date and end_date and _iso_date(start_date) != _iso_date(end_date):
-        return []
     if count is not None and (isinstance(count, bool) or not isinstance(count, int) or count < 0):
         raise HistoricalCandidateUnavailable("historical daily candidate count must be a non-negative integer")
     wanted = _requested_codes("", ",".join(codes))
-    rows = _load_daily_rows(_daily_candidate_file(), requested_date)
-    selected = [row for row in rows if wanted is None or row["code"] in wanted]
-    selected.sort(key=lambda row: str(row["code"]))
+    if trade_date:
+        dates = [requested_date]
+    else:
+        start = _iso_date(start_date or requested_date)
+        end = _iso_date(end_date or start)
+        if not start or not end or start > end:
+            return []
+        start_day = date.fromisoformat(start)
+        end_day = date.fromisoformat(end)
+        dates = []
+        current = start_day
+        while current <= end_day:
+            dates.append(current.isoformat())
+            current += timedelta(days=1)
+    selected: list[dict[str, Any]] = []
+    for selected_date in dates:
+        path = _daily_candidate_file_for_date(selected_date)
+        if path is None:
+            continue
+        rows = _load_daily_rows(path, selected_date)
+        selected.extend(row for row in rows if wanted is None or row["code"] in wanted)
+    selected.sort(key=lambda row: (str(row["trade_date"]), str(row["code"])))
     if count is not None:
         selected = selected[:count]
     return [
         StockQuoteItem(
             code=str(row["code"]),
-            trade_time=requested_date,
+            trade_time=str(row["trade_date"]),
             freq="1d",
             open=float(row["open"]),
             high=float(row["high"]),
