@@ -291,7 +291,6 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
               and (
                   (day_rows.market = 'SHSE' and left(day_rows.code, 1) = '6')
                   or (day_rows.market = 'SZSE' and left(day_rows.code, 1) in ('0', '3'))
-                  or (day_rows.market = 'BJSE' and (left(day_rows.code, 1) in ('4', '8') or left(day_rows.code, 3) = '920'))
               )
               and (%s = '' or day_rows.code = any(%s))
         ),
@@ -299,29 +298,6 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str = "") 
             select day_rows.*
             from candidate_rows day_rows
             {_STRATEGY_FACTOR_IDENTITY_JOIN_SQL}
-            union
-            select day_rows.*
-            from candidate_rows day_rows
-            join ref.stock_code_migration migration
-              on migration.old_market = day_rows.market
-             and migration.old_code = day_rows.code
-             and migration.trade_date = day_rows.trade_date
-             and migration.old_market = 'BJSE'
-             and migration.new_market = 'BJSE'
-            join ref.stock successor_rows
-              on successor_rows.market = migration.new_market
-             and successor_rows.code = migration.new_code
-             and successor_rows.listed_date <= day_rows.trade_date
-             and (successor_rows.delisted_date is null or successor_rows.delisted_date > day_rows.trade_date)
-            where not exists (
-                select 1
-                from ref.stock_code_migration competing_migration
-                where competing_migration.old_market = migration.old_market
-                  and competing_migration.old_code = migration.old_code
-                  and competing_migration.trade_date = migration.trade_date
-                  and (competing_migration.new_market, competing_migration.new_code)
-                      is distinct from (migration.new_market, migration.new_code)
-            )
         ),
         requested_stocks as (
             select distinct market, code
