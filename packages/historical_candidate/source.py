@@ -898,6 +898,56 @@ def get_stock_daily_market_value_derived_candidate(
     return result
 
 
+def get_stock_daily_valuation_pytdx_derived_candidate(
+    code: str, codes: str, trade_date: str, start_date: str, end_date: str
+) -> list[StockDailyValuationItem]:
+    """Derive PS and PCF from target-date market value and as-of PyTDX facts."""
+    finance_rows = _load_pytdx_rows(
+        _pytdx_candidate_file("QUOTEMUX_HISTORICAL_PYTDX_FINANCE_INFO_ROOT", "rows.json"),
+        "manifest.json",
+    )
+    finance_by_code = {
+        str(row.get("code", "")): row
+        for row in finance_rows
+        if str(row.get("market", "")).upper() in {"SHSE", "SZSE"}
+        and _in_scope(str(row.get("market", "")).upper(), str(row.get("code", "")))
+        and _iso_date(row.get("target_date")) == _iso_date(trade_date)
+    }
+    result: list[StockDailyValuationItem] = []
+    for row in _indicator_rows(code, codes, trade_date, start_date, end_date):
+        ps: float | None = None
+        pcf: float | None = None
+        finance_row = finance_by_code.get(str(row["code"]))
+        if isinstance(finance_row, dict) and finance_row.get("updated_on_or_before_target") is True:
+            raw = finance_row.get("raw_finance_info")
+            total_mv = row.get("total_mv")
+            revenue = raw.get("zhuyingshouru") if isinstance(raw, dict) else None
+            operating_cash_flow = raw.get("jingyingxianjinliu") if isinstance(raw, dict) else None
+            if (
+                _finite_number(total_mv)
+                and float(total_mv) > 0
+                and _finite_number(revenue)
+                and float(revenue) > 0
+            ):
+                ps = float(total_mv) / float(revenue)
+            if (
+                _finite_number(total_mv)
+                and float(total_mv) > 0
+                and _finite_number(operating_cash_flow)
+                and float(operating_cash_flow) > 0
+            ):
+                pcf = float(total_mv) / float(operating_cash_flow)
+        result.append(
+            StockDailyValuationItem(
+                code=str(row["code"]),
+                trade_date=str(row.get("trade_date") or trade_date or start_date or end_date),
+                ps=ps,
+                pcf=pcf,
+            )
+        )
+    return result
+
+
 def get_stock_transactions(code: str, trade_date: str, start: int = 0, count: int = 800) -> list[StockTransactionItem]:
     """Read source-native TDX transaction candidates without classifying direction."""
     raw_code = str(code).strip().upper()
