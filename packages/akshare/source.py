@@ -577,10 +577,12 @@ def get_stock_quotes(
 ) -> list[StockQuoteItem]:
     if freq == "tick":
         return []
+    scoped_codes = [scoped for code in codes if (scoped := requested_stock_code(code))]
+    if not scoped_codes:
+        return []
     start_dt, end_dt = _resolve_time_window(trade_date, start_date, end_date, start_time, end_time, count, freq.endswith("m"))
     items: list[StockQuoteItem] = []
-    for code in codes:
-        normalized_code = normalize_stock_code(code)
+    for normalized_code in scoped_codes:
         cache_path = build_cache_path("akshare", ["stocks", "quotes"], {"code": normalized_code, "freq": freq, "adjust": adjust})
         cache_df = read_cache_frame(cache_path)
         filtered_cache = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
@@ -2140,7 +2142,9 @@ def get_disclosure_dates(code: str, report_period: str, start_period: str, end_p
 
 
 def get_express(code: str, report_period: str, start_period: str, end_period: str) -> list[ExpressItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if normalized_code is None:
+        return []
     periods = _period_candidates(report_period, start_period, end_period)
     items: list[ExpressItem] = []
     for period in periods:
@@ -2148,7 +2152,9 @@ def get_express(code: str, report_period: str, start_period: str, end_period: st
         if result is None or result.empty:
             continue
         for _, row in result.iterrows():
-            row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+            row_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS, bound_code=normalized_code or "")
+            if not row_code:
+                continue
             if normalized_code and row_code != normalized_code:
                 continue
             items.append(
@@ -2168,7 +2174,9 @@ def get_express(code: str, report_period: str, start_period: str, end_period: st
 
 
 def get_forecasts(code: str, report_period: str, start_period: str, end_period: str) -> list[ForecastItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if normalized_code is None:
+        return []
     periods = _period_candidates(report_period, start_period, end_period)
     items: list[ForecastItem] = []
     for period in periods:
@@ -2176,7 +2184,9 @@ def get_forecasts(code: str, report_period: str, start_period: str, end_period: 
         if result is None or result.empty:
             continue
         for _, row in result.iterrows():
-            row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+            row_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS, bound_code=normalized_code or "")
+            if not row_code:
+                continue
             if normalized_code and row_code != normalized_code:
                 continue
             forecast_value = _float_value(row.get("预测数值"))
@@ -2528,7 +2538,7 @@ def _limit_order_amount_items_from_frame(frame: pd.DataFrame, trade_date: str, l
         return []
     items: list[LimitOrderAmountItem] = []
     for _, row in frame.iterrows():
-        code = normalize_stock_code(_row_text_by_columns(row, ("代码", "证券代码")))
+        code = scoped_stock_row_code(row, STOCK_CODE_FIELDS)
         if code == "":
             continue
         price = _float_value(row.get("最新价"))
