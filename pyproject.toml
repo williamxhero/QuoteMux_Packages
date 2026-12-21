@@ -33,4 +33,3 @@ quotemux_packages = ["py.typed"]
 "quotemux_packages.tushare" = ["quotemux_package.json", "requirements.txt"]
 "quotemux_packages.user_pyramid_archive" = ["requirements.txt"]
 "quotemux_packages.phields_l2_archive" = ["requirements.txt"]
-
