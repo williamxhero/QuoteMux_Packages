@@ -92,6 +92,38 @@ def _call_ak(api_name: str, func, *args, **kwargs):
     return call_provider_api("akshare", api_name, func, *args, **kwargs)
 
 
+SINA_INDEX_DAILY_URL = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+SINA_INDEX_DAILY_DATALEN = 1970
+
+
+def _fetch_index_daily_sina_direct(symbol: str) -> pd.DataFrame:
+    """Read recent index daily rows from Sina's public JSON endpoint.
+
+    AKShare's Sina wrapper can return a successful historical prefix that stops
+    before the requested end date. This direct route is only a supplement for
+    index daily data and leaves unavailable amount values as null.
+    """
+    response = requests.get(
+        SINA_INDEX_DAILY_URL,
+        params={
+            "symbol": symbol,
+            "scale": "240",
+            "ma": "no",
+            "datalen": str(SINA_INDEX_DAILY_DATALEN),
+        },
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=20,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, list):
+        return pd.DataFrame()
+    frame = pd.DataFrame(payload)
+    if "day" in frame.columns and "date" not in frame.columns:
+        frame = frame.rename(columns={"day": "date"})
+    return frame
+
+
 def _float_value(value: object) -> float | None:
     number = pd.to_numeric(value, errors="coerce")
     return float(number) if pd.notna(number) else None
@@ -444,16 +476,17 @@ def _fetch_index_daily_frame(index_code: str, freq: str, start_dt: datetime, end
                 result = _call_ak("index_zh_daily_sina", renamed_fetcher, symbol=symbol)
             except Exception:
                 result = pd.DataFrame()
-    if result is None or result.empty:
-        return pd.DataFrame()
+    if result is None:
+        result = pd.DataFrame()
 
     # Tencent can return a valid historical prefix while stopping before the
-    # requested end date. Supplement that prefix from the existing Sina route
-    # so a stale successful response does not hide newer available rows.
+    # requested end date. Supplement that prefix from the existing Sina routes
+    # and the direct public JSON route so a stale successful response does not
+    # hide newer available rows.
     if freq == "1d":
-        date_column = next((name for name in ("date", "日期", "时间") if name in result.columns), None)
+        date_column = next((name for name in ("date", "日期", "时间", "day") if name in result.columns), None)
         latest_result_date = pd.to_datetime(result[date_column], errors="coerce").max() if date_column else pd.NaT
-        if pd.notna(latest_result_date) and latest_result_date < pd.Timestamp(end_dt).normalize():
+        if result.empty or (pd.notna(latest_result_date) and latest_result_date < pd.Timestamp(end_dt).normalize()):
             supplemental_frames: list[pd.DataFrame] = []
             if legacy_fetcher is not None:
                 try:
@@ -469,11 +502,19 @@ def _fetch_index_daily_frame(index_code: str, freq: str, start_dt: datetime, end
                         supplemental_frames.append(supplemental)
                 except Exception:
                     pass
+            try:
+                supplemental = _fetch_index_daily_sina_direct(symbol)
+                if supplemental is not None and not supplemental.empty:
+                    supplemental_frames.append(supplemental)
+            except Exception:
+                pass
             if supplemental_frames:
                 result = pd.concat([result, *supplemental_frames], ignore_index=True)
+    if result.empty:
+        return pd.DataFrame()
     work = result.copy()
     work["index_code"] = normalize_index_code(index_code)
-    date_column = next((name for name in ("date", "日期", "时间") if name in work.columns), "date")
+    date_column = next((name for name in ("date", "日期", "时间", "day") if name in work.columns), "date")
     work["trade_time"] = pd.to_datetime(work[date_column], errors="coerce")
     work["freq"] = freq
     column_aliases = {
@@ -507,7 +548,11 @@ def _fetch_index_daily_frame(index_code: str, freq: str, start_dt: datetime, end
     elif freq == "1mo":
         work = work.set_index("trade_time").resample("ME", label="left", closed="left").agg({"index_code": "last", "freq": "last", "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum", "amount": "sum"}).reset_index()
         work = work[work["close"].notna()]
-    return work.drop_duplicates(subset=["index_code", "trade_time", "freq"], keep="last").sort_values("trade_time").reset_index(drop=True)
+    key_columns = ["index_code", "trade_time", "freq"]
+    value_columns = ["open", "high", "low", "close", "volume", "amount"]
+    for column in value_columns:
+        work[column] = work.groupby(key_columns, sort=False, dropna=False)[column].transform(lambda values: values.ffill().bfill())
+    return work.drop_duplicates(subset=key_columns, keep="last").sort_values("trade_time").reset_index(drop=True)
 
 
 def _frame_to_stock_quotes(df: pd.DataFrame, freq: str, adjust: str) -> list[StockQuoteItem]:
