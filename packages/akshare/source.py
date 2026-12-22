@@ -55,6 +55,12 @@ from .._stock_rows import AUCTION_CODE_FIELDS, STOCK_CODE_FIELDS, requested_stoc
 from .._stock_scope import a_stock_market_for_code, member_index_code
 
 
+def _is_in_scope_a_share(code: object) -> bool:
+    """Backward-compatible internal predicate for ordinary SH/SZ A shares."""
+    text = str(code).strip()
+    return len(text) == 6 and text.isascii() and text.isdigit() and a_stock_market_for_code(text) is not None
+
+
 DEFAULT_LOOKBACK_DAYS = 30
 AKSHARE_PERIOD_MAP = {
     "1d": "daily",
@@ -257,8 +263,8 @@ def _akshare_stock_symbol(code: str) -> str:
 
 def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -> list[AdjFactorItem]:
     del base_date
-    normalized_code = normalize_stock_code(code)
-    if not normalized_code.startswith(("2", "9")):
+    normalized_code = requested_stock_code(code)
+    if not normalized_code or not normalized_code.startswith(("2", "9")):
         return []
     start_value = format_date_value(start_date)
     end_value = format_date_value(end_date)
@@ -577,10 +583,12 @@ def get_stock_quotes(
 ) -> list[StockQuoteItem]:
     if freq == "tick":
         return []
+    scoped_codes = [scoped for code in codes if (scoped := requested_stock_code(code))]
+    if not scoped_codes:
+        return []
     start_dt, end_dt = _resolve_time_window(trade_date, start_date, end_date, start_time, end_time, count, freq.endswith("m"))
     items: list[StockQuoteItem] = []
-    for code in codes:
-        normalized_code = normalize_stock_code(code)
+    for normalized_code in scoped_codes:
         cache_path = build_cache_path("akshare", ["stocks", "quotes"], {"code": normalized_code, "freq": freq, "adjust": adjust})
         cache_df = read_cache_frame(cache_path)
         filtered_cache = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
@@ -1745,7 +1753,9 @@ def get_news_events(
 
 
 def get_stock_money_flow(code: str, trade_date: str, start_date: str, end_date: str, view: str) -> list[StockMoneyFlowItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return []
     actual_start, actual_end = _date_range_from_request(trade_date, start_date, end_date, 120)
     if curl_requests is None:
         result = _call_ak("stock_individual_fund_flow", ak.stock_individual_fund_flow, stock=normalized_code, market=_stock_market(normalized_code))
@@ -1808,7 +1818,9 @@ def get_stock_money_flow(code: str, trade_date: str, start_date: str, end_date: 
 
 
 def get_shareholder_count(code: str, trade_date: str, start_date: str, end_date: str) -> list[ShareholderCountItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return []
     actual_start, actual_end = _date_range_from_request(trade_date, start_date, end_date, 720)
     result = _call_ak("stock_zh_a_gdhs_detail_em", ak.stock_zh_a_gdhs_detail_em, symbol=normalized_code)
     if result is None or result.empty:
@@ -1844,7 +1856,9 @@ def get_shareholder_changes(code: str, trade_date: str, start_date: str, end_dat
 
 
 def get_shareholder_top10(code: str, report_period: str, start_period: str, end_period: str, float_only: bool) -> list[ShareholderTop10Item]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return []
     periods = _period_candidates(report_period, start_period, end_period)
     if periods == []:
         return []
@@ -1875,7 +1889,9 @@ def get_shareholder_top10(code: str, report_period: str, start_period: str, end_
 
 
 def get_hk_connect_holdings(code: str, trade_date: str, start_date: str, end_date: str) -> list[HKConnectHoldingItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return []
     actual_start, actual_end = _date_range_from_request(trade_date, start_date, end_date, 120)
     result = _call_ak("stock_hsgt_individual_em", ak.stock_hsgt_individual_em, symbol=normalized_code)
     if result is None or result.empty:
@@ -1898,7 +1914,9 @@ def get_hk_connect_holdings(code: str, trade_date: str, start_date: str, end_dat
 
 
 def get_pledge_stats(code: str, trade_date: str, start_date: str, end_date: str) -> list[PledgeStatItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if normalized_code is None:
+        return []
     actual_start, actual_end = _date_range_from_request(trade_date, start_date, end_date, 30)
     query_date = actual_end.replace("-", "")
     result = _call_ak("stock_gpzy_pledge_ratio_em", ak.stock_gpzy_pledge_ratio_em, date=query_date)
@@ -1906,7 +1924,9 @@ def get_pledge_stats(code: str, trade_date: str, start_date: str, end_date: str)
         return []
     items: list[PledgeStatItem] = []
     for _, row in result.iterrows():
-        row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+        row_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS)
+        if not row_code:
+            continue
         row_date = format_date_value(row.get("交易日期", ""))
         if normalized_code and row_code != normalized_code:
             continue
@@ -1925,7 +1945,9 @@ def get_pledge_stats(code: str, trade_date: str, start_date: str, end_date: str)
 
 
 def get_pledge_details(code: str, start_date: str, end_date: str, status: str) -> list[PledgeDetailItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if normalized_code is None:
+        return []
     actual_start, actual_end = _date_range_from_request("", start_date, end_date, 720)
     if status:
         return []
@@ -1934,7 +1956,9 @@ def get_pledge_details(code: str, start_date: str, end_date: str, status: str) -
         return []
     items: list[PledgeDetailItem] = []
     for _, row in result.iterrows():
-        row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+        row_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS)
+        if not row_code:
+            continue
         row_start = format_date_value(row.get("质押开始日期", ""))
         if normalized_code and row_code != normalized_code:
             continue
@@ -1955,7 +1979,9 @@ def get_pledge_details(code: str, start_date: str, end_date: str, status: str) -
 
 
 def get_dividends(code: str, start_date: str, end_date: str) -> list[DividendItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return []
     actual_start, actual_end = _date_range_from_request("", start_date, end_date, 720)
     result = _call_ak("stock_dividend_cninfo", ak.stock_dividend_cninfo, symbol=normalized_code)
     if result is None or result.empty:
@@ -1981,14 +2007,18 @@ def get_dividends(code: str, start_date: str, end_date: str) -> list[DividendIte
 
 
 def get_repurchases(code: str, start_date: str, end_date: str) -> list[RepurchaseItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return []
     actual_start, actual_end = _date_range_from_request("", start_date, end_date, 720)
     result = _call_ak("stock_repurchase_em", ak.stock_repurchase_em)
     if result is None or result.empty:
         return []
     items: list[RepurchaseItem] = []
     for _, row in result.iterrows():
-        row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+        row_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS)
+        if not row_code:
+            continue
         if row_code != normalized_code:
             continue
         announce_date = format_date_value(row.get("最新公告日期", ""))
@@ -2009,7 +2039,9 @@ def get_repurchases(code: str, start_date: str, end_date: str) -> list[Repurchas
 
 
 def get_rights_issues(code: str, start_date: str, end_date: str) -> list[RightsIssueItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return []
     actual_start, actual_end = _date_range_from_request("", start_date, end_date, 1440)
     result = _call_ak("stock_allotment_cninfo", ak.stock_allotment_cninfo, symbol=normalized_code, start_date=actual_start.replace("-", ""), end_date=actual_end.replace("-", ""))
     if result is None or result.empty:
@@ -2033,7 +2065,9 @@ def get_rights_issues(code: str, start_date: str, end_date: str) -> list[RightsI
 
 
 def fetch_rights_issues_required(code: str, start_date: str, end_date: str) -> list[RightsIssueItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return []
     if ak is None:
         raise RuntimeError("AkShare 不可用")
     actual_start, actual_end = _date_range_from_request("", start_date, end_date, 1440)
@@ -2066,7 +2100,9 @@ def fetch_rights_issues_required(code: str, start_date: str, end_date: str) -> l
 
 
 def get_share_changes(code: str, trade_date: str, start_date: str, end_date: str) -> list[ShareChangeItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return []
     actual_start, actual_end = _date_range_from_request(trade_date, start_date, end_date, 1440)
     result = _call_ak("stock_zh_a_gbjg_em", ak.stock_zh_a_gbjg_em, symbol=_em_secucode(normalized_code))
     if result is None or result.empty:
@@ -2090,7 +2126,9 @@ def get_share_changes(code: str, trade_date: str, start_date: str, end_date: str
 
 
 def get_unlock_schedules(code: str, unlock_date: str, start_date: str, end_date: str) -> list[UnlockScheduleItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return []
     actual_start, actual_end = _date_range_from_request(unlock_date, start_date, end_date, 720)
     result = _call_ak("stock_restricted_release_queue_em", ak.stock_restricted_release_queue_em, symbol=normalized_code)
     if result is None or result.empty:
@@ -2114,7 +2152,9 @@ def get_unlock_schedules(code: str, unlock_date: str, start_date: str, end_date:
 
 
 def get_disclosure_dates(code: str, report_period: str, start_period: str, end_period: str) -> list[DisclosureDateItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if normalized_code is None:
+        return []
     periods = _period_candidates(report_period, start_period, end_period)
     items: list[DisclosureDateItem] = []
     for period in periods:
@@ -2122,7 +2162,9 @@ def get_disclosure_dates(code: str, report_period: str, start_period: str, end_p
         if result is None or result.empty:
             continue
         for _, row in result.iterrows():
-            row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+            row_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS)
+            if not row_code:
+                continue
             if normalized_code and row_code != normalized_code:
                 continue
             items.append(
@@ -2138,7 +2180,9 @@ def get_disclosure_dates(code: str, report_period: str, start_period: str, end_p
 
 
 def get_express(code: str, report_period: str, start_period: str, end_period: str) -> list[ExpressItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if normalized_code is None:
+        return []
     periods = _period_candidates(report_period, start_period, end_period)
     items: list[ExpressItem] = []
     for period in periods:
@@ -2146,7 +2190,9 @@ def get_express(code: str, report_period: str, start_period: str, end_period: st
         if result is None or result.empty:
             continue
         for _, row in result.iterrows():
-            row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+            row_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS)
+            if not row_code:
+                continue
             if normalized_code and row_code != normalized_code:
                 continue
             items.append(
@@ -2166,7 +2212,9 @@ def get_express(code: str, report_period: str, start_period: str, end_period: st
 
 
 def get_forecasts(code: str, report_period: str, start_period: str, end_period: str) -> list[ForecastItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if normalized_code is None:
+        return []
     periods = _period_candidates(report_period, start_period, end_period)
     items: list[ForecastItem] = []
     for period in periods:
@@ -2174,7 +2222,9 @@ def get_forecasts(code: str, report_period: str, start_period: str, end_period: 
         if result is None or result.empty:
             continue
         for _, row in result.iterrows():
-            row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+            row_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS)
+            if not row_code:
+                continue
             if normalized_code and row_code != normalized_code:
                 continue
             forecast_value = _float_value(row.get("预测数值"))
@@ -2195,7 +2245,16 @@ def get_forecasts(code: str, report_period: str, start_period: str, end_period: 
 
 
 def get_stock_finance_indicators(code: str, codes: str, report_period: str, start_period: str, end_period: str) -> list[StockFinanceIndicatorItem]:
-    request_codes = [normalize_stock_code(item) for item in ([code] if code else codes.split(",")) if normalize_stock_code(item)]
+    if code:
+        single_code = requested_stock_code(code)
+        if not single_code:
+            return []
+        request_codes = [single_code]
+    else:
+        validated_codes = requested_stock_codes(codes)
+        if validated_codes is None:
+            return []
+        request_codes = [item for item in validated_codes if item]
     periods = [format_date_value(item) for item in _period_candidates(report_period, start_period, end_period)]
     items: list[StockFinanceIndicatorItem] = []
     for request_code in request_codes:
@@ -2223,7 +2282,9 @@ def get_stock_finance_indicators(code: str, codes: str, report_period: str, star
 
 
 def get_main_business(code: str, report_period: str, start_period: str, end_period: str, classification: str) -> list[MainBusinessItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return []
     periods = [format_date_value(item) for item in _period_candidates(report_period, start_period, end_period)]
     result = _call_ak("stock_zygc_em", ak.stock_zygc_em, symbol=_ak_secucode(normalized_code))
     if result is None or result.empty:
@@ -2264,10 +2325,12 @@ def _financial_statement_frame(code: str, report_type: str) -> pd.DataFrame:
 
 
 def get_stock_financial_statements(codes: list[str], report_period: str, start_period: str, end_period: str, report_type: str) -> list[StockFinancialStatementItem]:
+    request_codes = [scoped for code in codes if (scoped := requested_stock_code(code))]
+    if not request_codes:
+        return []
     periods = [format_date_value(item) for item in _period_candidates(report_period, start_period, end_period)]
     items: list[StockFinancialStatementItem] = []
-    for code in codes:
-        normalized_code = normalize_stock_code(code)
+    for normalized_code in request_codes:
         result = _financial_statement_frame(normalized_code, report_type)
         if result is None or result.empty:
             continue
@@ -2294,7 +2357,9 @@ def get_stock_financial_statements(codes: list[str], report_period: str, start_p
 
 
 def get_company_profile(code: str) -> StockProfileItem | None:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if not normalized_code:
+        return None
     result = _call_ak("stock_profile_cninfo", ak.stock_profile_cninfo, symbol=normalized_code)
     if result is None or result.empty:
         return None
@@ -2430,14 +2495,18 @@ def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, l
 
 
 def get_surveys(code: str, survey_date: str, start_date: str, end_date: str) -> list[SurveyItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if normalized_code is None:
+        return []
     actual_start, actual_end = _date_range_from_request(survey_date, start_date, end_date, 365)
     result = _call_ak("stock_jgdy_detail_em", ak.stock_jgdy_detail_em, date=actual_start.replace("-", ""))
     if result is None or result.empty:
         return []
     items: list[SurveyItem] = []
     for _, row in result.iterrows():
-        row_code = normalize_stock_code(_row_text_by_columns(row, ("代码", "浠ｇ爜")))
+        row_code = scoped_stock_row_code(row, STOCK_CODE_FIELDS)
+        if not row_code:
+            continue
         row_date = format_date_value(row.get("调研日期", ""))
         if normalized_code and row_code != normalized_code:
             continue
@@ -2522,7 +2591,7 @@ def _limit_order_amount_items_from_frame(frame: pd.DataFrame, trade_date: str, l
         return []
     items: list[LimitOrderAmountItem] = []
     for _, row in frame.iterrows():
-        code = normalize_stock_code(_row_text_by_columns(row, ("代码", "证券代码")))
+        code = scoped_stock_row_code(row, STOCK_CODE_FIELDS)
         if code == "":
             continue
         price = _float_value(row.get("最新价"))

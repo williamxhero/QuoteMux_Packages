@@ -10,6 +10,7 @@ import requests
 from platform_models import StockQuoteItem
 from quotemux.infra.provider_config import get_provider_config_value
 from quotemux.infra.provider_runtime.core import call_provider_api
+from quotemux.stock_scope import scoped_stock_code
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -34,12 +35,10 @@ def _endpoint() -> tuple[str, int]:
 
 
 def _normalise_code(value: object) -> str:
-    text = str(value).strip()
-    if text.endswith((".SH", ".SZ", ".BJ")):
-        text = text[:-3]
-    if not text.isdigit() or len(text) != 6:
-        raise FreeStockdbError(f"invalid stock code: {value!r}")
-    return text
+    try:
+        return scoped_stock_code(value)
+    except ValueError as exc:
+        raise FreeStockdbError(f"invalid stock code: {value!r}") from exc
 
 
 def _date_text(value: object) -> str:
@@ -106,7 +105,9 @@ def _row_from_payload(payload: Any) -> dict[str, Any] | None:
         # a one-element data/result container; accept those without broadening
         # the query beyond one exact key.
         for key in ("data", "result", "value"):
-            if key in payload and isinstance(payload[key], (dict, list)):
+            if key in payload:
+                if not isinstance(payload[key], (dict, list)):
+                    raise FreeStockdbError("free-stockdb exact-key response has an unexpected shape")
                 return _row_from_payload(payload[key])
         return {str(key): value for key, value in payload.items()}
     if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], dict):

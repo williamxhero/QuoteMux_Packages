@@ -442,7 +442,9 @@ def get_stock_quotes(
     start_dt, end_dt = _resolve_time_window(trade_date, start_date, end_date, start_time, end_time, count, freq.endswith("m"))
     items: list[StockQuoteItem] = []
     for code in codes:
-        normalized_code = normalize_stock_code(code)
+        normalized_code = requested_stock_code(code)
+        if not normalized_code:
+            continue
         cache_path = build_cache_path("efinance", ["stocks", "quotes"], {"code": normalized_code, "freq": freq, "adjust": adjust})
         cache_df = read_cache_frame(cache_path)
         filtered_cache = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
@@ -602,7 +604,9 @@ def get_dragon_tiger(trade_date: str, start_date: str, end_date: str, code: str,
 
 
 def get_shareholder_count(code: str, trade_date: str, start_date: str, end_date: str) -> list[ShareholderCountItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if code and not normalized_code:
+        return []
     periods = _period_candidates(trade_date, start_date, end_date)
     if periods == []:
         periods = [""]
@@ -612,7 +616,9 @@ def get_shareholder_count(code: str, trade_date: str, start_date: str, end_date:
         if result is None or result.empty:
             continue
         for _, row in result.iterrows():
-            row_code = normalize_stock_code(str(row.get("股票代码", "")))
+            row_code = scoped_stock_row_code(row, ("股票代码", "代码", "code", "ts_code"))
+            if not row_code:
+                continue
             if normalized_code and row_code != normalized_code:
                 continue
             items.append(
@@ -631,7 +637,9 @@ def _company_performance_frame(period: str) -> pd.DataFrame:
 
 
 def get_express(code: str, report_period: str, start_period: str, end_period: str) -> list[ExpressItem]:
-    normalized_code = normalize_stock_code(code)
+    normalized_code = requested_stock_code(code)
+    if code and not normalized_code:
+        return []
     periods = _period_candidates(report_period, start_period, end_period)
     if periods == []:
         periods = [""]
@@ -641,7 +649,9 @@ def get_express(code: str, report_period: str, start_period: str, end_period: st
         if result is None or result.empty:
             continue
         for _, row in result.iterrows():
-            row_code = normalize_stock_code(str(row.get("股票代码", "")))
+            row_code = scoped_stock_row_code(row, ("股票代码", "代码", "code", "ts_code"))
+            if not row_code:
+                continue
             if normalized_code and row_code != normalized_code:
                 continue
             items.append(
@@ -661,7 +671,9 @@ def get_express(code: str, report_period: str, start_period: str, end_period: st
 
 
 def get_stock_finance_indicators(code: str, codes: str, report_period: str, start_period: str, end_period: str) -> list[StockFinanceIndicatorItem]:
-    request_codes = [normalize_stock_code(item) for item in ([code] if code else codes.split(",")) if normalize_stock_code(item)]
+    request_codes = [requested for item in ([code] if code else codes.split(",")) if (requested := requested_stock_code(item))]
+    if (code and not request_codes) or (not code and codes.strip() and not request_codes):
+        return []
     periods = _period_candidates(report_period, start_period, end_period)
     if periods == []:
         periods = [""]
@@ -671,7 +683,9 @@ def get_stock_finance_indicators(code: str, codes: str, report_period: str, star
         if result is None or result.empty:
             continue
         for _, row in result.iterrows():
-            row_code = normalize_stock_code(str(row.get("股票代码", "")))
+            row_code = scoped_stock_row_code(row, ("股票代码", "代码", "code", "ts_code"))
+            if not row_code:
+                continue
             if request_codes and row_code not in request_codes:
                 continue
             items.append(
