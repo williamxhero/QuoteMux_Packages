@@ -1,0 +1,145 @@
+{
+  "package_id": "historical_candidate",
+  "version": "0.1.0",
+  "source_name": "historical-candidate-archive",
+  "display_name": "Historical Candidate Archive",
+  "description": "读取显式配置的历史候选归档，供开发和回测诊断使用。不是正式来源。",
+  "capabilities": [
+    {
+      "capability_id": "stocks.quotes.intraday",
+      "support_level": "partial",
+      "handler_name": "get_stock_quotes",
+      "mergeable": false,
+      "notes": "显式配置的 Sina 15 分钟候选归档，仅供离线开发和回测；频率固定为 15m，不满足 1m 合同。"
+    },
+    {
+      "capability_id": "stocks.trades.transactions",
+      "support_level": "partial",
+      "handler_name": "get_stock_transactions",
+      "mergeable": false,
+      "notes": "读取显式 TDX 逐笔候选归档，保留原始 buyorsell；不分类、不派生资金流、不加入默认 source order。"
+    },
+    {
+      "capability_id": "stocks.quotes.daily",
+      "support_level": "partial",
+      "handler_name": "get_stock_quotes",
+      "mergeable": false,
+      "notes": "显式配置的 TDX 沪深普通 A 股日线候选归档，仅供离线开发和回测；不加入默认 source order，formal_admission=false。"
+    },
+    {
+      "capability_id": "stocks.factors.adj",
+      "support_level": "partial",
+      "handler_name": "get_adj_factors",
+      "mergeable": false,
+      "notes": "显式配置的 AKShare 复权因子候选归档，仅供开发和回测；不加入默认 source order，formal_admission=false。"
+    },
+    {
+      "capability_id": "indexes.quotes.daily",
+      "support_level": "partial",
+      "handler_name": "get_index_quotes",
+      "mergeable": false,
+      "notes": "显式配置的 000300 指数历史候选归档，仅供开发和回测；不加入默认 source order，formal_admission=false。"
+    },
+    {
+      "capability_id": "stocks.indicators.money_flow.snapshot",
+      "support_level": "partial",
+      "handler_name": "get_stock_money_flow_snapshot",
+      "mergeable": false,
+      "notes": "只读取 QUOTEMUX_HISTORICAL_CANDIDATE_ROOT 下的 candidate 归档。返回的缺失字段保持 null，formal_admission=false，不得作为正式回补来源。"
+    },
+    {
+      "capability_id": "stocks.indicators.money_flow.source_native",
+      "support_level": "partial",
+      "handler_name": "get_stock_money_flow_source_native_snapshot",
+      "mergeable": false,
+      "notes": "只返回 candidate_sources.supermind_iwencai 中的原始 XL/L/M 主动买卖金额和来源标识。字段保持 active_buy_xl_l_m_amount / active_sell_xl_l_m_amount 命名，不映射 active_buy_amount，不加入正式 source order。"
+    },
+    {
+      "capability_id": "stocks.indicators.dividend_source_native",
+      "support_level": "partial",
+      "handler_name": "get_stock_dividend_source_native_snapshot",
+      "mergeable": false,
+      "notes": "读取最新股息候选聚合中的 Eastmoney、Sina HTML 和 Yahoo source-specific 字段及状态，不映射正式 dv_ratio/dv_ttm，不加入正式 source order。"
+    },
+    {
+      "capability_id": "stocks.indicators.volume_ratio_source_native",
+      "support_level": "partial",
+      "handler_name": "get_stock_volume_ratio_source_native_snapshot",
+      "mergeable": false,
+      "notes": "读取 Sina 日线窗口计算的 volume-ratio 候选，保留 lookback_days、来源和状态，不映射正式 volume_ratio。"
+    },
+    {
+      "capability_id": "stocks.finance.pytdx_finance_info_source_native",
+      "support_level": "partial",
+      "handler_name": "get_stock_pytdx_finance_info_source_native_snapshot",
+      "mergeable": false,
+      "notes": "读取 PyTDX get_finance_info 原始候选字段与目标日前更新时间，不做单位归一化或正式财务指标映射。"
+    },
+    {
+      "capability_id": "stocks.corporate_actions.pytdx_xdxr_source_native",
+      "support_level": "partial",
+      "handler_name": "get_stock_pytdx_xdxr_source_native_snapshot",
+      "mergeable": false,
+      "notes": "读取 PyTDX get_xdxr_info 的截至目标日股本变动摘要，保留 tdx 原始字段和单位提示，不映射正式股本或分红事实。"
+    },
+    {
+      "capability_id": "stocks.indicators.daily_basic",
+      "support_level": "partial",
+      "handler_name": "get_stock_daily_basic",
+      "mergeable": false,
+      "notes": "候选归档中的股本、换手率字段，仅供开发和回测，formal_admission=false。"
+    },
+    {
+      "capability_id": "stocks.indicators.daily_valuation",
+      "support_level": "partial",
+      "handler_name": "get_stock_daily_valuation",
+      "mergeable": false,
+      "notes": "候选归档中的市盈率、市净率和股息率字段，仅供开发和回测，缺失值保持 null。"
+    },
+    {
+      "capability_id": "stocks.indicators.daily_market_value",
+      "support_level": "partial",
+      "handler_name": "get_stock_daily_market_value",
+      "mergeable": false,
+      "notes": "候选归档中的市值字段，仅供开发和回测，formal_admission=false。"
+    },
+    {
+      "capability_id": "stocks.indicators.daily_market_value_derived_candidate",
+      "support_level": "partial",
+      "handler_name": "get_stock_daily_market_value_derived_candidate",
+      "mergeable": false,
+      "notes": "使用同一 Eastmoney value-analysis 候选中的 free_share 与 close 相乘推导 free_mv，保留候选计算，不映射正式字段。"
+    },
+    {
+      "capability_id": "stocks.indicators.daily_valuation_pytdx_derived_candidate",
+      "support_level": "partial",
+      "handler_name": "get_stock_daily_valuation_pytdx_derived_candidate",
+      "mergeable": false,
+      "notes": "仅使用目标日前 PyTDX finance-info 的主营收入与经营现金流，结合目标日总市值推导 ps/pcf，保留候选计算，不映射正式估值字段。"
+    }
+  ],
+  "capability_tags": ["candidate", "offline", "historical"],
+  "config_schema": [],
+  "secret_fields": [],
+  "supports_multi_instance": true,
+  "handler_targets": {
+    "get_stock_transactions": "quotemux_packages.historical_candidate.source:get_stock_transactions",
+    "get_stock_transaction_direction_summary": "quotemux_packages.historical_candidate.source:get_stock_transaction_direction_summary",
+    "get_stock_quotes": "quotemux_packages.historical_candidate.source:get_stock_quotes",
+    "get_adj_factors": "quotemux_packages.historical_candidate.source:get_adj_factors",
+    "get_index_quotes": "quotemux_packages.historical_candidate.source:get_index_quotes",
+    "get_stock_money_flow_snapshot": "quotemux_packages.historical_candidate.source:get_stock_money_flow_snapshot",
+    "get_stock_money_flow_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_money_flow_source_native_snapshot",
+    "get_stock_dividend_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_dividend_source_native_snapshot",
+    "get_stock_volume_ratio_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_volume_ratio_source_native_snapshot",
+    "get_stock_pytdx_finance_info_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_pytdx_finance_info_source_native_snapshot",
+    "get_stock_pytdx_xdxr_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_pytdx_xdxr_source_native_snapshot",
+    "get_stock_daily_basic": "quotemux_packages.historical_candidate.source:get_stock_daily_basic",
+    "get_stock_daily_valuation": "quotemux_packages.historical_candidate.source:get_stock_daily_valuation",
+    "get_stock_daily_valuation_pytdx_derived_candidate": "quotemux_packages.historical_candidate.source:get_stock_daily_valuation_pytdx_derived_candidate",
+    "get_stock_daily_market_value": "quotemux_packages.historical_candidate.source:get_stock_daily_market_value",
+    "get_stock_daily_market_value_derived_candidate": "quotemux_packages.historical_candidate.source:get_stock_daily_market_value_derived_candidate"
+  },
+  "origin": "builtin",
+  "package_root": ""
+}
