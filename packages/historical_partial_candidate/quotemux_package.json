@@ -1,0 +1,42 @@
+{
+  "package_id": "historical_partial_candidate",
+  "version": "0.1.0",
+  "source_name": "historical_partial_candidate",
+  "display_name": "Historical partial candidates",
+  "description": "显式读取来源不完整的沪深普通 A 股历史日线候选，供开发和回测诊断。",
+  "capabilities": [
+    {
+      "capability_id": "stocks.quotes.daily_candidate_partial",
+      "support_level": "partial",
+      "handler_name": "get_stock_quotes",
+      "mergeable": false,
+      "notes": "仅在显式配置候选归档根目录时读取。缺失字段返回 null，零成交占位默认过滤。"
+    }
+  ],
+  "capability_tags": ["candidate", "historical", "partial", "read-only"],
+  "config_schema": [
+    {
+      "name": "candidate_root",
+      "field_type": "string",
+      "title": "候选归档根目录",
+      "description": "绝对路径，可用操作系统路径分隔符指定多个候选批次。",
+      "required": false,
+      "default_value": ""
+    },
+    {
+      "name": "include_zero_volume",
+      "field_type": "bool",
+      "title": "包含零成交占位",
+      "description": "是否包含来源标注的零成交量行。默认关闭。",
+      "required": false,
+      "default_value": "false"
+    }
+  ],
+  "secret_fields": [],
+  "supports_multi_instance": false,
+  "handler_targets": {
+    "get_stock_quotes": "quotemux_packages.historical_partial_candidate.source:get_stock_quotes"
+  },
+  "origin": "builtin",
+  "package_root": ""
+}
