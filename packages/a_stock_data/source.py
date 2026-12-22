@@ -10,7 +10,7 @@ import tempfile
 import urllib.error
 import urllib.request
 import zipfile
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -265,16 +265,27 @@ def get_stock_quotes(
         dates = [requested_date]
     else:
         if not start_date or not end_date:
-            raise ValueError("a_stock_data requires one exact trade date")
+            raise ValueError("a_stock_data requires start_date and end_date")
         start, end = _normalize_date(start_date), _normalize_date(end_date)
-        if start != end:
-            raise ValueError("a_stock_data accepts one exact trade date only")
-        dates = [start]
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+        if first > last:
+            raise ValueError("start_date must not be after end_date")
+        dates = []
+        current = first
+        while current <= last:
+            if current.weekday() < 5:
+                dates.append(current.isoformat())
+            current += timedelta(days=1)
     wanted = {normalize_stock_code(code) for code in codes}
     items: list[StockQuoteItem] = []
     for day in dates:
         ymd = day.replace("-", "")
-        url, _content = _cached_package(ymd)
+        try:
+            url, _content = _cached_package(ymd)
+        except ValueError as exc:
+            if not requested_date and "non-trading day or not published" in str(exc):
+                continue
+            raise
         try:
             rows = _day_rows(ymd)
         except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
