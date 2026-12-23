@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from .._stock_rows import requested_stock_code
-from .._daily_bars import daily_metrics, daily_observations, explicit_suspension
+from .._daily_bars import daily_metrics, daily_observations, explicit_suspension, matching_daily_rows
 
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_datetime_range, latest_n_rows, merge_cache_frame, read_cache_frame, write_cache_frame
 from quotemux.common import intraday_quote_cache_needs_refresh
@@ -275,6 +275,10 @@ def _fetch_stock_daily_frame(code: str, freq: str, start_dt: datetime, end_dt: d
     out = pd.DataFrame(records)
     if out.empty:
         return out
+    if freq == "1d":
+        out = matching_daily_rows(out, normalized, bound=True)
+        if out.empty:
+            return out
     out["code"] = normalized
     time_column = "date_time" if "date_time" in out.columns else "datetime"
     out["trade_time"] = pd.to_datetime(out[time_column], errors="coerce")
@@ -420,7 +424,7 @@ def get_stock_quotes(
             return []
         cache_path = build_cache_path("opentdx", ["stocks", "quotes"], {"code": normalized_code, "adjust": adjust, "source_freq": "1m" if intraday else freq})
         raw_cache = read_cache_frame(cache_path)
-        cache_df = daily_observations(raw_cache) if freq == "1d" else raw_cache
+        cache_df = daily_observations(raw_cache, normalized_code) if freq == "1d" else raw_cache
         need_refresh = True
         if not cache_df.empty:
             filtered_cache = filter_frame_by_datetime_range(cache_df, "trade_time", request_start_dt, request_end_dt)
@@ -432,13 +436,13 @@ def get_stock_quotes(
                 # 单只股票连接失败不能丢弃同批其他股票，缺口交给后续 provider 或下一轮补采。
                 fetched_df = pd.DataFrame()
             if freq == "1d":
-                fetched_df = daily_observations(fetched_df)
+                fetched_df = daily_observations(fetched_df, normalized_code)
             if not fetched_df.empty:
                 merged_df = merge_cache_frame(raw_cache, fetched_df, ["code", "trade_time", "freq"], ["trade_time"])
                 write_cache_frame(cache_path, merged_df)
                 cache_df = merged_df
         if freq == "1d":
-            cache_df = daily_metrics(cache_df)
+            cache_df = daily_metrics(cache_df, normalized_code)
         filtered_df = filter_frame_by_datetime_range(cache_df, "trade_time", request_start_dt, request_end_dt)
         if filtered_df.empty:
             return []

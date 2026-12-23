@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from .._stock_rows import requested_stock_code
-from .._daily_bars import daily_metrics, daily_observations, explicit_suspension
+from .._daily_bars import daily_metrics, daily_observations, explicit_suspension, matching_daily_rows
 
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_datetime_range, latest_n_rows, merge_cache_frame, read_cache_frame, write_cache_frame
 from quotemux.common import intraday_quote_cache_needs_refresh
@@ -227,6 +227,10 @@ def _normalize_history_frame(
     if records is None or records.empty:
         return pd.DataFrame()
     work = records.copy()
+    if code_column == "code" and freq == "1d":
+        work = matching_daily_rows(work, code_value, bound=True)
+        if work.empty:
+            return work
     if "datetime" in work.columns:
         work["trade_time"] = pd.to_datetime(work["datetime"], errors="coerce")
     else:
@@ -267,6 +271,8 @@ def _fetch_stock_history_frame(code: str, freq: str, start_dt: datetime, end_dt:
             fetch_count=fetch_count,
         )
         frame = _normalize_history_frame(result, "code", normalized_code, freq)
+        if freq == "1d":
+            frame = daily_metrics(frame)
         return filter_frame_by_datetime_range(frame, "trade_time", start_dt, end_dt)
 
     return _call_mootdx("quotes.bars", _fetch_from_server)
@@ -534,17 +540,17 @@ def get_stock_quotes(
             continue
         cache_path = build_cache_path("mootdx", ["stocks", "quotes"], {"code": normalized_code, "freq": freq})
         raw_cache = read_cache_frame(cache_path)
-        cache_df = daily_observations(raw_cache) if freq == "1d" else raw_cache
+        cache_df = daily_observations(raw_cache, normalized_code) if freq == "1d" else raw_cache
         filtered_cache = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
         if filtered_cache.empty or (count and len(filtered_cache) < count) or intraday_quote_cache_needs_refresh(filtered_cache, freq, start_dt, end_dt, count):
             fetched_df = _fetch_stock_history_frame(normalized_code, freq, start_dt, end_dt)
             if freq == "1d":
-                fetched_df = daily_observations(fetched_df)
+                fetched_df = daily_observations(fetched_df, normalized_code)
             if not fetched_df.empty:
                 cache_df = merge_cache_frame(raw_cache, fetched_df, ["code", "trade_time", "freq"], ["trade_time"])
                 write_cache_frame(cache_path, cache_df)
         if freq == "1d":
-            cache_df = daily_metrics(cache_df)
+            cache_df = daily_metrics(cache_df, normalized_code)
         filtered_df = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
         filtered_df = latest_n_rows(filtered_df, "trade_time", count)
         items.extend(_frame_to_stock_quotes(filtered_df, freq))

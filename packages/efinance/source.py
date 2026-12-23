@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from .._daily_bars import daily_metrics, daily_observations, explicit_suspension
+from .._daily_bars import daily_metrics, daily_observations, explicit_suspension, matching_daily_rows
 
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_date_range, filter_frame_by_datetime_range, latest_n_rows, merge_cache_frame, read_cache_frame, write_cache_frame
 from quotemux.common import intraday_quote_cache_needs_refresh
@@ -255,11 +255,13 @@ def _resolve_time_window(
 
 
 def _fetch_stock_history_frame(code: str, freq: str, start_dt: datetime, end_dt: datetime, adjust: str) -> pd.DataFrame:
+    # Include the preceding sessions for a cold, single-day request across holidays.
+    history_start = start_dt - timedelta(days=14) if freq == "1d" else start_dt
     result = _call_ef(
         "stock.get_quote_history",
         ef.stock.get_quote_history,
         normalize_stock_code(code),
-        start_dt.strftime("%Y%m%d"),
+        history_start.strftime("%Y%m%d"),
         end_dt.strftime("%Y%m%d"),
         EFINANCE_FREQ_MAP[freq],
         EFINANCE_ADJUST_MAP.get(adjust, 0),
@@ -267,7 +269,9 @@ def _fetch_stock_history_frame(code: str, freq: str, start_dt: datetime, end_dt:
     )
     if result is None or result.empty:
         return pd.DataFrame()
-    work = result.copy()
+    work = matching_daily_rows(result, code) if freq == "1d" else result.copy()
+    if work.empty:
+        return work
     work["code"] = work["股票代码"].astype(str).str.zfill(6)
     work["trade_time"] = pd.to_datetime(work["日期"], errors="coerce")
     work["freq"] = freq
@@ -283,7 +287,10 @@ def _fetch_stock_history_frame(code: str, freq: str, start_dt: datetime, end_dt:
     work = work[columns]
     work = work.dropna(subset=["trade_time"])
     work, _ = calibrate_quote_units(work)
-    return work.drop_duplicates(subset=["code", "trade_time", "freq"], keep="last").sort_values("trade_time").reset_index(drop=True)
+    work = work.drop_duplicates(subset=["code", "trade_time", "freq"], keep="last").sort_values("trade_time").reset_index(drop=True)
+    if freq == "1d":
+        work = filter_frame_by_datetime_range(daily_metrics(work), "trade_time", start_dt, end_dt)
+    return work
 
 
 def _fetch_index_history_frame(index_code: str, freq: str, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
@@ -455,17 +462,17 @@ def get_stock_quotes(
             continue
         cache_path = build_cache_path("efinance", ["stocks", "quotes"], {"code": normalized_code, "freq": freq, "adjust": adjust})
         raw_cache = read_cache_frame(cache_path)
-        cache_df = daily_observations(raw_cache) if freq == "1d" else raw_cache
+        cache_df = daily_observations(raw_cache, normalized_code) if freq == "1d" else raw_cache
         filtered_cache = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
         if filtered_cache.empty or (count and len(filtered_cache) < count) or intraday_quote_cache_needs_refresh(filtered_cache, freq, start_dt, end_dt, count):
             fetched_df = _fetch_stock_history_frame(normalized_code, freq, start_dt, end_dt, adjust)
             if freq == "1d":
-                fetched_df = daily_observations(fetched_df)
+                fetched_df = daily_observations(fetched_df, normalized_code)
             if not fetched_df.empty:
                 cache_df = merge_cache_frame(raw_cache, fetched_df, ["code", "trade_time", "freq"], ["trade_time"])
                 write_cache_frame(cache_path, cache_df)
         if freq == "1d":
-            cache_df = daily_metrics(cache_df)
+            cache_df = daily_metrics(cache_df, normalized_code)
         filtered_df = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
         filtered_df = latest_n_rows(filtered_df, "trade_time", count)
         items.extend(_frame_to_stock_quotes(filtered_df, freq, adjust))
@@ -542,6 +549,11 @@ def get_index_members(index_code: str, trade_date: str) -> list[IndexMemberItem]
     return items
 
 
+def _finite_snapshot_value(value: object) -> float | None:
+    number = _float_value(value)
+    return number if number is not None and isfinite(number) else None
+
+
 def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
     try:
         actual_trade_date = date.fromisoformat(format_date_value(trade_date))
@@ -558,22 +570,24 @@ def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
         dates = _snapshot_dates(row)
         if dates is None or dates[0] != actual_trade_date:
             continue
-        pre_close = _float_value(row.get("昨日收盘", row.get("昨收")))
-        close = _float_value(row.get("最新价", row.get("收盘")))
-        change = _float_value(row.get("涨跌额"))
-        pct_chg = _float_value(row.get("涨跌幅"))
+        pre_close = _finite_snapshot_value(row.get("昨日收盘", row.get("昨收")))
+        close = _finite_snapshot_value(row.get("最新价", row.get("收盘")))
+        change = _finite_snapshot_value(row.get("涨跌额"))
+        pct_chg = _finite_snapshot_value(row.get("涨跌幅"))
         if change is None and close is not None and pre_close is not None:
             change = close - pre_close
         if pct_chg is None and change is not None and pre_close not in {None, 0}:
             pct_chg = change / pre_close * 100
-        volume = _float_value(row.get("成交量"))
-        amount = _float_value(row.get("成交额"))
-        opening = _float_value(row.get("今开", row.get("开盘")))
-        high = _float_value(row.get("最高"))
-        low = _float_value(row.get("最低"))
+        volume = _finite_snapshot_value(row.get("成交量"))
+        amount = _finite_snapshot_value(row.get("成交额"))
+        opening = _finite_snapshot_value(row.get("今开", row.get("开盘")))
+        high = _finite_snapshot_value(row.get("最高"))
+        low = _finite_snapshot_value(row.get("最低"))
         suspended = explicit_suspension(row)
         if not suspended and not any((opening, high, low, close, volume, amount)):
             continue
+        if pct_chg is not None and not isfinite(pct_chg):
+            pct_chg = None
         if close == 0:
             change = pct_chg = None
         items.append(
