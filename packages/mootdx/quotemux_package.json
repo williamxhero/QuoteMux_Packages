@@ -39,6 +39,13 @@
       "handler_name": "get_stock_quotes",
       "mergeable": true,
       "notes": ""
+    },
+    {
+      "capability_id": "stocks.trades.transactions",
+      "support_level": "native",
+      "handler_name": "get_stock_transactions",
+      "mergeable": false,
+      "notes": "历史逐笔成交，保留 TDX 原生买卖方向和手数"
     }
   ],
   "capability_tags": [
@@ -69,7 +76,8 @@
     "get_current_stock_bars": "quotemux_packages.mootdx.source:get_current_stock_bars",
     "get_index_members": "quotemux_packages.mootdx.source:get_index_members",
     "get_index_quotes": "quotemux_packages.mootdx.source:get_index_quotes",
-    "get_stock_quotes": "quotemux_packages.mootdx.source:get_stock_quotes"
+    "get_stock_quotes": "quotemux_packages.mootdx.source:get_stock_quotes",
+    "get_stock_transactions": "quotemux_packages.mootdx.source:get_stock_transactions"
   },
   "origin": "builtin",
   "package_root": ""
