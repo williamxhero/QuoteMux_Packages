@@ -57,9 +57,9 @@ def daily_metrics(frame: pd.DataFrame, code: str = "") -> pd.DataFrame:
     valid = close.where(close.gt(0))
     previous = valid.groupby(work["code"]).ffill().groupby(work["code"]).shift()
     if "pre_close" in work:
-        # A cached window can begin mid-history. Never reuse a zero lag.
+        # A source window may include sessions absent from this sparse cache.
         prior = pd.to_numeric(work["pre_close"], errors="coerce")
-        previous = previous.fillna(prior.where(prior.gt(0) & prior.lt(float("inf"))))
+        previous = prior.where(prior.gt(0) & prior.lt(float("inf"))).fillna(previous)
     work["pre_close"] = previous
     work["change"] = valid - previous
     work["pct_chg"] = (work["change"] / previous * 100).replace([float("inf"), -float("inf")], float("nan"))
