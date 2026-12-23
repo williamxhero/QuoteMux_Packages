@@ -55,12 +55,24 @@ def daily_metrics(frame: pd.DataFrame, code: str = "") -> pd.DataFrame:
         return work
     close = pd.to_numeric(work["close"], errors="coerce")
     valid = close.where(close.gt(0))
-    previous = valid.groupby(work["code"]).ffill().groupby(work["code"]).shift()
+    def lag(values: pd.Series) -> pd.Series:
+        return values.groupby(work["code"]).ffill().groupby(work["code"]).shift()
+
+    previous = lag(valid)
+    dates = pd.to_datetime(work["trade_time"], errors="coerce")
+    previous_date = lag(dates.where(valid.notna()))
     if "pre_close" in work:
-        # A source window may include sessions absent from this sparse cache.
         prior = pd.to_numeric(work["pre_close"], errors="coerce")
-        previous = prior.where(prior.gt(0) & prior.lt(float("inf"))).fillna(previous)
+        usable = prior.gt(0) & prior.lt(float("inf"))
+        # A cropped source window can contain a newer close than the sparse cache.
+        # Undated legacy metrics never outrank an observed previous session.
+        source_date = pd.to_datetime(work.get("pre_close_date", pd.Series(pd.NaT, index=work.index)), errors="coerce")
+        newer = source_date.lt(dates) & (previous_date.isna() | source_date.gt(previous_date))
+        use_prior = usable & (newer | (previous.isna() & source_date.isna()))
+        previous = previous.mask(use_prior, prior)
+        previous_date = previous_date.mask(use_prior, source_date)
     work["pre_close"] = previous
+    work["pre_close_date"] = previous_date
     work["change"] = valid - previous
     work["pct_chg"] = (work["change"] / previous * 100).replace([float("inf"), -float("inf")], float("nan"))
     return work
