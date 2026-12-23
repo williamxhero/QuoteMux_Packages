@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+import json
 import os
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -10,9 +12,10 @@ import pandas as pd
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_datetime_range, latest_n_rows, merge_cache_frame, read_cache_frame, write_cache_frame
 from quotemux.common import intraday_quote_cache_needs_refresh
 from quotemux.infra.common import build_time_bounds, format_datetime_value, normalize_index_code, normalize_stock_code
+from quotemux.stock_scope import scoped_stock_code, stock_in_scope
 from quotemux.runtime_core.quality import calibrate_quote_units
 from quotemux.infra.provider_runtime.core import call_provider_api
-from platform_models import IndexMemberItem, IndexQuoteItem, StockQuoteItem
+from platform_models import IndexMemberItem, IndexQuoteItem, StockQuoteItem, StockTransactionItem
 from .._stock_rows import scoped_constituent_code
 from .._stock_scope import member_index_code
 
@@ -52,6 +55,7 @@ MOOTDX_BAR_PAGE_SIZE = 800
 # Keep one provider page so recovery can refetch a completed Bar even when the
 # minute-level recovery timer was unavailable for several trading sessions.
 MOOTDX_CURRENT_BAR_FETCH_COUNT = MOOTDX_BAR_PAGE_SIZE
+EVIDENCE_ROOT_ENV = "MHK_MOOTDX_EVIDENCE_ROOT"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 INDEX_MEMBER_NAME_MAP = {
     "000016": "上证50",
@@ -114,6 +118,23 @@ def _resolve_servers() -> list[tuple[str, int]]:
     return servers or list(DEFAULT_SERVERS)
 
 
+def _write_request_evidence(api_name: str, server: tuple[str, int], outcome: str, error: Exception | None = None) -> None:
+    root_text = os.getenv(EVIDENCE_ROOT_ENV, "").strip()
+    if not root_text:
+        return
+    directory = Path(root_text) / datetime.now().strftime("%Y%m%dT%H%M%S%f")
+    directory.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, object] = {
+        "api_name": api_name,
+        "server": f"{server[0]}:{server[1]}",
+        "outcome": outcome,
+    }
+    if error is not None:
+        payload["error_type"] = type(error).__name__
+        payload["error"] = str(error)
+    (directory / "manifest.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def _call_mootdx(api_name: str, callback):
     _require_available()
     last_error: Exception | None = None
@@ -128,6 +149,7 @@ def _call_mootdx(api_name: str, callback):
             return result
         except Exception as exc:
             last_error = exc
+            _write_request_evidence(api_name, server, "request_error", exc)
     if last_error is not None:
         raise last_error
     return pd.DataFrame()
@@ -420,6 +442,67 @@ def _frame_to_index_quotes(df: pd.DataFrame, freq: str) -> list[IndexQuoteItem]:
     return items
 
 
+def _transaction_date(value: str) -> tuple[str, str]:
+    """Return the public ISO date and the integer date expected by Mootdx."""
+    text = str(value).strip()
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError:
+        if len(text) != 8 or not text.isdigit():
+            raise ValueError("trade_date must be YYYY-MM-DD or YYYYMMDD") from None
+        try:
+            parsed = datetime.strptime(text, "%Y%m%d").date()
+        except ValueError:
+            raise ValueError("trade_date must be YYYY-MM-DD or YYYYMMDD") from None
+    return parsed.isoformat(), parsed.strftime("%Y%m%d")
+
+
+def get_stock_transactions(code: str, trade_date: str, start: int = 0, count: int = 800) -> list[StockTransactionItem]:
+    """Return one page of source-native historical transactions for an A share."""
+    if start < 0:
+        raise ValueError("start must be non-negative")
+    if count < 1 or count > 1000:
+        raise ValueError("count must be between 1 and 1000")
+    try:
+        normalized_code = scoped_stock_code(code)
+    except ValueError:
+        return []
+    public_date, provider_date = _transaction_date(trade_date)
+
+    def _fetch(client) -> pd.DataFrame:
+        return client.transactions(symbol=normalized_code, start=start, offset=count, date=provider_date)
+
+    records = _call_mootdx("quotes.transactions.history", _fetch)
+    if records is None:
+        return []
+    if not isinstance(records, pd.DataFrame):
+        records = pd.DataFrame(records)
+    if records.empty:
+        return []
+
+    items: list[StockTransactionItem] = []
+    for sequence, (_, row) in enumerate(records.iterrows(), start=start):
+        trade_time = row.get("time", row.get("trade_time", ""))
+        if pd.isna(trade_time):
+            trade_time = ""
+        price = row.get("price")
+        volume = row.get("vol", row.get("volume"))
+        direction = row.get("buyorsell")
+        items.append(
+            StockTransactionItem(
+                code=normalized_code,
+                trade_date=public_date,
+                trade_time=str(trade_time),
+                sequence=sequence,
+                price=float(price) if price is not None and not pd.isna(price) else None,
+                volume_lots=int(volume) if volume is not None and not pd.isna(volume) else None,
+                buyorsell=int(direction) if direction is not None and not pd.isna(direction) else None,
+                source="mootdx/tdxpy",
+            )
+        )
+    return items
+
+
 def get_stock_quotes(
     codes: list[str],
     freq: str,
@@ -438,6 +521,8 @@ def get_stock_quotes(
     items: list[StockQuoteItem] = []
     for code in codes:
         normalized_code = normalize_stock_code(code)
+        if not stock_in_scope(normalized_code):
+            continue
         cache_path = build_cache_path("mootdx", ["stocks", "quotes"], {"code": normalized_code, "freq": freq})
         cache_df = read_cache_frame(cache_path)
         filtered_cache = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
