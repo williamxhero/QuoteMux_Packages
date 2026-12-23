@@ -9,6 +9,9 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from .._stock_rows import requested_stock_code
+from .._daily_bars import daily_metrics, daily_observations, explicit_suspension
+
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_datetime_range, latest_n_rows, merge_cache_frame, read_cache_frame, write_cache_frame
 from quotemux.common import intraday_quote_cache_needs_refresh
 from quotemux.infra.common import INTRADAY_RULES, add_quote_metrics, aggregate_ohlc, build_time_bounds, format_datetime_value, normalize_index_code, normalize_stock_code
@@ -283,9 +286,12 @@ def _fetch_stock_daily_frame(code: str, freq: str, start_dt: datetime, end_dt: d
     out["close"] = pd.to_numeric(out["close"], errors="coerce")
     out["volume"] = pd.to_numeric(out["vol"], errors="coerce")
     out["amount"] = pd.to_numeric(out["amount"], errors="coerce")
-    out = out[["code", "trade_time", "freq", "open", "high", "low", "close", "volume", "amount", "adjust"]]
+    columns = ["code", "trade_time", "freq", "open", "high", "low", "close", "volume", "amount", "adjust"]
+    if freq == "1d" and "is_suspended" in out:
+        columns.append("is_suspended")
+    out = out[columns]
     out = out.dropna(subset=["trade_time"])
-    out = add_quote_metrics(out)
+    out = daily_metrics(out) if freq == "1d" else add_quote_metrics(out)
     out = filter_frame_by_datetime_range(out, "trade_time", start_dt, end_dt)
     out = out.drop_duplicates(subset=["code", "trade_time", "freq"], keep="last")
     return out.sort_values("trade_time").reset_index(drop=True)
@@ -336,7 +342,8 @@ def _frame_to_stock_quotes(df: pd.DataFrame, freq: str) -> list[StockQuoteItem]:
     if df.empty:
         return []
     items: list[StockQuoteItem] = []
-    for _, row in df.sort_values("trade_time").iterrows():
+    work = daily_metrics(df) if freq == "1d" else df.sort_values("trade_time")
+    for _, row in work.iterrows():
         items.append(
             StockQuoteItem(
                 code=str(row["code"]),
@@ -352,7 +359,7 @@ def _frame_to_stock_quotes(df: pd.DataFrame, freq: str) -> list[StockQuoteItem]:
                 volume=float(row["volume"]) if "volume" in row and pd.notna(row["volume"]) else None,
                 amount=float(row["amount"]) if pd.notna(row["amount"]) else None,
                 adjust=str(row["adjust"]),
-                is_suspended=(freq == "1d" and pd.notna(row["volume"]) and pd.notna(row["amount"]) and float(row["volume"]) == 0 and float(row["amount"]) == 0),
+                is_suspended=explicit_suspension(row),
                 is_st=False,
             )
         )
@@ -408,23 +415,30 @@ def get_stock_quotes(
         request_end_dt = datetime.now()
 
     def _load_code(code: str) -> list[StockQuoteItem]:
-        normalized_code = normalize_stock_code(code)
+        normalized_code = requested_stock_code(code)
+        if not normalized_code:
+            return []
         cache_path = build_cache_path("opentdx", ["stocks", "quotes"], {"code": normalized_code, "adjust": adjust, "source_freq": "1m" if intraday else freq})
-        cache_df = read_cache_frame(cache_path)
+        raw_cache = read_cache_frame(cache_path)
+        cache_df = daily_observations(raw_cache) if freq == "1d" else raw_cache
         need_refresh = True
         if not cache_df.empty:
             filtered_cache = filter_frame_by_datetime_range(cache_df, "trade_time", request_start_dt, request_end_dt)
-            need_refresh = filtered_cache.empty or intraday_quote_cache_needs_refresh(filtered_cache, freq, request_start_dt, request_end_dt, count)
+            need_refresh = filtered_cache.empty or (freq == "1d" and count and len(filtered_cache) < count) or intraday_quote_cache_needs_refresh(filtered_cache, freq, request_start_dt, request_end_dt, count)
         if need_refresh:
             try:
                 fetched_df = _fetch_stock_intraday_frame(normalized_code, request_start_dt, request_end_dt, adjust) if intraday else _fetch_stock_daily_frame(normalized_code, freq, request_start_dt, request_end_dt, adjust)
             except Exception:
                 # 单只股票连接失败不能丢弃同批其他股票，缺口交给后续 provider 或下一轮补采。
                 fetched_df = pd.DataFrame()
+            if freq == "1d":
+                fetched_df = daily_observations(fetched_df)
             if not fetched_df.empty:
-                merged_df = merge_cache_frame(cache_df, fetched_df, ["code", "trade_time", "freq"], ["trade_time"])
+                merged_df = merge_cache_frame(raw_cache, fetched_df, ["code", "trade_time", "freq"], ["trade_time"])
                 write_cache_frame(cache_path, merged_df)
                 cache_df = merged_df
+        if freq == "1d":
+            cache_df = daily_metrics(cache_df)
         filtered_df = filter_frame_by_datetime_range(cache_df, "trade_time", request_start_dt, request_end_dt)
         if filtered_df.empty:
             return []

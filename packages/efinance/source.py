@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from .._daily_bars import daily_metrics, daily_observations, explicit_suspension
+
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_date_range, filter_frame_by_datetime_range, latest_n_rows, merge_cache_frame, read_cache_frame, write_cache_frame
 from quotemux.common import intraday_quote_cache_needs_refresh
 from quotemux.infra.common import build_time_bounds, format_date_value, format_datetime_value, normalize_index_code, normalize_stock_code
@@ -275,7 +277,10 @@ def _fetch_stock_history_frame(code: str, freq: str, start_dt: datetime, end_dt:
     work["close"] = pd.to_numeric(work["收盘"], errors="coerce")
     work["volume"] = pd.to_numeric(work["成交量"], errors="coerce")
     work["amount"] = pd.to_numeric(work["成交额"], errors="coerce")
-    work = work[["code", "trade_time", "freq", "open", "high", "low", "close", "volume", "amount"]]
+    columns = ["code", "trade_time", "freq", "open", "high", "low", "close", "volume", "amount"]
+    if freq == "1d" and "is_suspended" in work:
+        columns.append("is_suspended")
+    work = work[columns]
     work = work.dropna(subset=["trade_time"])
     work, _ = calibrate_quote_units(work)
     return work.drop_duplicates(subset=["code", "trade_time", "freq"], keep="last").sort_values("trade_time").reset_index(drop=True)
@@ -347,10 +352,13 @@ def _frame_to_stock_quotes(df: pd.DataFrame, freq: str, adjust: str) -> list[Sto
     items: list[StockQuoteItem] = []
     if df.empty:
         return items
-    work = df.sort_values("trade_time").copy()
-    work["pre_close"] = work["close"].shift(1)
-    work["change"] = work["close"] - work["pre_close"]
-    work["pct_chg"] = work["change"] / work["pre_close"] * 100
+    if freq == "1d":
+        work = daily_metrics(df)
+    else:
+        work = df.sort_values("trade_time").copy()
+        work["pre_close"] = work["close"].shift(1)
+        work["change"] = work["close"] - work["pre_close"]
+        work["pct_chg"] = work["change"] / work["pre_close"] * 100
     for _, row in work.iterrows():
         items.append(
             StockQuoteItem(
@@ -367,7 +375,7 @@ def _frame_to_stock_quotes(df: pd.DataFrame, freq: str, adjust: str) -> list[Sto
                 volume=float(row["volume"]) if pd.notna(row["volume"]) else None,
                 amount=float(row["amount"]) if pd.notna(row["amount"]) else None,
                 adjust=adjust,
-                is_suspended=bool(row["is_suspended"]) if "is_suspended" in row and pd.notna(row["is_suspended"]) else False,
+                is_suspended=explicit_suspension(row),
                 is_st=bool(row["is_st"]) if "is_st" in row and pd.notna(row["is_st"]) else False,
             )
         )
@@ -446,13 +454,18 @@ def get_stock_quotes(
         if not normalized_code:
             continue
         cache_path = build_cache_path("efinance", ["stocks", "quotes"], {"code": normalized_code, "freq": freq, "adjust": adjust})
-        cache_df = read_cache_frame(cache_path)
+        raw_cache = read_cache_frame(cache_path)
+        cache_df = daily_observations(raw_cache) if freq == "1d" else raw_cache
         filtered_cache = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
         if filtered_cache.empty or (count and len(filtered_cache) < count) or intraday_quote_cache_needs_refresh(filtered_cache, freq, start_dt, end_dt, count):
             fetched_df = _fetch_stock_history_frame(normalized_code, freq, start_dt, end_dt, adjust)
+            if freq == "1d":
+                fetched_df = daily_observations(fetched_df)
             if not fetched_df.empty:
-                cache_df = merge_cache_frame(cache_df, fetched_df, ["code", "trade_time", "freq"], ["trade_time"])
+                cache_df = merge_cache_frame(raw_cache, fetched_df, ["code", "trade_time", "freq"], ["trade_time"])
                 write_cache_frame(cache_path, cache_df)
+        if freq == "1d":
+            cache_df = daily_metrics(cache_df)
         filtered_df = filter_frame_by_datetime_range(cache_df, "trade_time", start_dt, end_dt)
         filtered_df = latest_n_rows(filtered_df, "trade_time", count)
         items.extend(_frame_to_stock_quotes(filtered_df, freq, adjust))
@@ -555,14 +568,22 @@ def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
             pct_chg = change / pre_close * 100
         volume = _float_value(row.get("成交量"))
         amount = _float_value(row.get("成交额"))
+        opening = _float_value(row.get("今开", row.get("开盘")))
+        high = _float_value(row.get("最高"))
+        low = _float_value(row.get("最低"))
+        suspended = explicit_suspension(row)
+        if not suspended and not any((opening, high, low, close, volume, amount)):
+            continue
+        if close == 0:
+            change = pct_chg = None
         items.append(
             StockQuoteItem(
                 code=code,
                 trade_time=actual_trade_date.isoformat(),
                 freq="1d",
-                open=_float_value(row.get("今开", row.get("开盘"))),
-                high=_float_value(row.get("最高")),
-                low=_float_value(row.get("最低")),
+                open=opening,
+                high=high,
+                low=low,
                 close=close,
                 pre_close=pre_close,
                 change=change,
@@ -570,7 +591,7 @@ def get_stock_daily_snapshot_full(trade_date: str) -> list[StockQuoteItem]:
                 volume=volume,
                 amount=amount,
                 adjust="none",
-                is_suspended=(volume == 0 and amount == 0),
+                is_suspended=suspended,
             )
         )
     return sorted(items, key=lambda item: item.code)
