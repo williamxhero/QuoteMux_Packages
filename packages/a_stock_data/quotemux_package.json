@@ -32,6 +32,13 @@
       "handler_name": "get_stock_price_band_snapshot",
       "mergeable": false,
       "notes": "Exact-date post-close price bands for a supplied SSE/SZSE membership. Recognized no-limit records return null prices with explicit no_limit status."
+    },
+    {
+      "capability_id": "stocks.quotes.daily_no_trade",
+      "support_level": "native",
+      "handler_name": "get_stock_daily_no_trade_placeholders",
+      "mergeable": false,
+      "notes": "精确日期 TDX 原件中的显式零成交占位，仅供停牌候选核验，不生成 OHLCV 事实。"
     }
   ],
   "capability_tags": [
