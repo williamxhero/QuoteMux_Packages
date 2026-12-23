@@ -529,8 +529,9 @@ def _load_transaction_rows(path: Path, trade_date: str) -> list[dict[str, Any]]:
         raise HistoricalCandidateUnavailable(
             f"transaction candidate rows SHA-256 disagrees expected={expected_digest} actual={digest}"
         )
-    manifest_date = _iso_date(manifest.get("trade_date"))
-    if manifest_date != trade_date:
+    manifest_trade_date = manifest.get("trade_date")
+    manifest_date = None if manifest_trade_date == "multiple" else _iso_date(manifest_trade_date)
+    if manifest_date is not None and manifest_date != trade_date:
         return []
     try:
         payload = json.loads(data.decode("utf-8"))
@@ -554,7 +555,9 @@ def _load_transaction_rows(path: Path, trade_date: str) -> list[dict[str, Any]]:
         buyorsell = raw.get("buyorsell")
         if market not in {"SHSE", "SZSE"} or not _CODE.fullmatch(code) or not _in_scope(market, code):
             raise HistoricalCandidateUnavailable(f"transaction candidate row is outside SH/SZ scope: {market}.{code}")
-        if row_date != trade_date or not re.fullmatch(r"\d{2}:\d{2}(?::\d{2})?", trade_time):
+        if row_date != trade_date:
+            continue
+        if not re.fullmatch(r"\d{2}:\d{2}(?::\d{2})?", trade_time):
             raise HistoricalCandidateUnavailable(f"transaction candidate row has invalid date/time: {code}.{row_date} {trade_time}")
         if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
             raise HistoricalCandidateUnavailable(f"transaction candidate row has invalid sequence: {code}.{sequence!r}")
