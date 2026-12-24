@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterator
 import zlib
 
 from platform_models import StockQuoteItem
+from quotemux.stock_scope import stock_in_scope
 
 TDX_PACKAGE_URL = "https://www.tdx.com.cn/products/data/data/g4day/{ymd}.zip"
 TDX_MIN_STOCK_ROWS = {"sh": 1800, "sz": 2400}
@@ -50,11 +51,9 @@ def normalize_stock_code(value: object) -> str:
 
 
 def _market_for_code(code: str) -> str | None:
-    if code.startswith("6"):
-        return "sh"
-    if code.startswith(("0", "3")) and not code.startswith(("395", "399")):
-        return "sz"
-    return None
+    if not stock_in_scope(code):
+        return None
+    return "sh" if code.startswith("6") else "sz"
 
 
 def _stock_market(market: str, code: str) -> bool:
@@ -232,6 +231,7 @@ def get_stock_daily_no_trade_placeholders(trade_date: str) -> dict[str, Any]:
     url, content = _cached_package(ymd)
     rows: list[dict[str, Any]] = []
     _parse_package(content, ymd, no_trade=rows)
+    rows = [row for row in rows if not _is_index_row(row)]
     return {"source_url": url, "archive_sha256": hashlib.sha256(content).hexdigest(), "rows": rows}
 
 
