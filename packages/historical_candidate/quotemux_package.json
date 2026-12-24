@@ -27,6 +27,13 @@
       "notes": "显式配置的 TDX 沪深普通 A 股日线候选归档，仅供离线开发和回测；不加入默认 source order，formal_admission=false。"
     },
     {
+      "capability_id": "stocks.suspension_status.source_native",
+      "support_level": "partial",
+      "handler_name": "get_stock_suspension_status_source_native_snapshot",
+      "mergeable": false,
+      "notes": "显式路径读取 Baostock tradestatus 历史候选和 n/a 状态，仅供离线研究；source-native 状态保留，不改变正式停牌事实、provider order 或 MarketHub coverage。"
+    },
+    {
       "capability_id": "stocks.factors.adj",
       "support_level": "partial",
       "handler_name": "get_adj_factors",
@@ -126,6 +133,7 @@
     "get_stock_transactions": "quotemux_packages.historical_candidate.source:get_stock_transactions",
     "get_stock_transaction_direction_summary": "quotemux_packages.historical_candidate.source:get_stock_transaction_direction_summary",
     "get_stock_quotes": "quotemux_packages.historical_candidate.source:get_stock_quotes",
+    "get_stock_suspension_status_source_native_snapshot": "quotemux_packages.historical_candidate.source:get_stock_suspension_status_source_native_snapshot",
     "get_adj_factors": "quotemux_packages.historical_candidate.source:get_adj_factors",
     "get_index_quotes": "quotemux_packages.historical_candidate.source:get_index_quotes",
     "get_stock_money_flow_snapshot": "quotemux_packages.historical_candidate.source:get_stock_money_flow_snapshot",

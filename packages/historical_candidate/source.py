@@ -107,6 +107,120 @@ def _volume_ratio_candidate_file() -> Path:
     return candidates[-1]
 
 
+def _suspension_status_candidate_files() -> tuple[Path, Path]:
+    raw = os.getenv("QUOTEMUX_HISTORICAL_SUSPENSION_STATUS_CANDIDATE_ROOT", "").strip()
+    if not raw:
+        raise HistoricalCandidateUnavailable(
+            "historical suspension-status candidate requires "
+            "QUOTEMUX_HISTORICAL_SUSPENSION_STATUS_CANDIDATE_ROOT"
+        )
+    root = Path(raw).expanduser()
+    if not root.is_absolute():
+        raise HistoricalCandidateUnavailable("suspension-status candidate root must be absolute")
+    panel = root if root.is_file() else root / "rows.csv"
+    sidecar = panel.with_suffix(".json")
+    if not panel.is_file() or not sidecar.is_file():
+        raise HistoricalCandidateUnavailable("suspension-status candidate panel or sidecar is unavailable")
+    return panel, sidecar
+
+
+def get_stock_suspension_status_source_native_snapshot(
+    trade_date: str,
+    code: str = "",
+    codes: str = "",
+) -> list[dict[str, Any]]:
+    """Read an explicit, hashed Baostock status panel for offline research only."""
+    actual_date = _iso_date(trade_date)
+    if not actual_date:
+        return []
+    try:
+        date.fromisoformat(actual_date)
+    except ValueError as exc:
+        raise HistoricalCandidateUnavailable("suspension-status candidate date is invalid") from exc
+    requested = _requested_codes(code, codes)
+    if requested is not None:
+        for item in requested:
+            if not _in_scope("SHSE" if item.startswith(_SH) else "SZSE", item):
+                raise HistoricalCandidateUnavailable(f"suspension-status code is out of scope: {item}")
+    panel, sidecar = _suspension_status_candidate_files()
+    try:
+        manifest = json.loads(sidecar.read_text(encoding="utf-8"))
+        raw = panel.read_bytes()
+        expected_panel = hashlib.sha256(raw).hexdigest()
+        if (not isinstance(manifest, dict)
+                or manifest.get("source") != "baostock.query_history_k_data_plus"
+                or manifest.get("formal_admission") is not False
+                or manifest.get("production_write") is not False
+                or manifest.get("panel_sha256") != expected_panel):
+            raise HistoricalCandidateUnavailable("suspension-status candidate manifest or SHA-256 is invalid")
+        text = raw.decode("utf-8-sig")
+        lines = text.splitlines()
+        if not lines:
+            raise HistoricalCandidateUnavailable("suspension-status candidate panel is empty")
+        expected_header = ["trade_date", "market", "code", "daily_suspended", "history_matched",
+                           "baostock_tradestatus", "state", "source_path", "fetched_utc"]
+        import csv
+        reader = csv.DictReader(lines)
+        if reader.fieldnames != expected_header:
+            raise HistoricalCandidateUnavailable("suspension-status candidate panel header is invalid")
+        result = []
+        seen = set()
+        selected_symbols = set()
+        for row in reader:
+            day, market, symbol = row["trade_date"], row["market"], row["code"]
+            key = (market, symbol, day)
+            if key in seen:
+                raise HistoricalCandidateUnavailable("suspension-status candidate has duplicate security/date")
+            seen.add(key)
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                raise HistoricalCandidateUnavailable("suspension-status candidate date is invalid")
+            try:
+                date.fromisoformat(day)
+            except ValueError as exc:
+                raise HistoricalCandidateUnavailable("suspension-status candidate date is invalid") from exc
+            if not _CODE.fullmatch(symbol) or not _in_scope(market, symbol):
+                raise HistoricalCandidateUnavailable("suspension-status candidate identity is out of scope")
+            if (market == "SHSE") != symbol.startswith(_SH) or (market == "SZSE") != symbol.startswith(_SZ):
+                raise HistoricalCandidateUnavailable("suspension-status candidate market conflicts with code")
+            status = row["baostock_tradestatus"]
+            state = row["state"]
+            if state == "suspended" and status != "0" or state == "trading" and status != "1":
+                raise HistoricalCandidateUnavailable("suspension-status candidate state disagrees with raw status")
+            if state not in {"suspended", "trading", "pending", "failed", "empty", "date_miss", "unknown"}:
+                raise HistoricalCandidateUnavailable("suspension-status candidate state is invalid")
+            if status and status not in {"0", "1"}:
+                raise HistoricalCandidateUnavailable("suspension-status candidate raw status is invalid")
+            if day != actual_date or requested is not None and symbol not in requested:
+                continue
+            selected_symbols.add(symbol)
+            result.append({
+                "market": market, "code": symbol, "trade_date": day,
+                "baostock_tradestatus": status or None,
+                "candidate_suspended": (status == "0") if status else None,
+                "candidate_status": state,
+                "source": "baostock.query_history_k_data_plus",
+                "version": manifest.get("version", "00.9.30"),
+                "fetched_utc": row["fetched_utc"] or None,
+                "formal_admission": False, "production_write": False,
+            })
+        if requested is not None:
+            for symbol in sorted(requested - selected_symbols):
+                market = "SHSE" if symbol.startswith(_SH) else "SZSE"
+                result.append({
+                    "market": market, "code": symbol, "trade_date": actual_date,
+                    "baostock_tradestatus": None, "candidate_suspended": None,
+                    "candidate_status": "not_in_panel",
+                    "source": "baostock.query_history_k_data_plus",
+                    "version": manifest.get("version", "00.9.30"),
+                    "fetched_utc": None, "formal_admission": False, "production_write": False,
+                })
+        return sorted(result, key=lambda row: row["code"])
+    except HistoricalCandidateUnavailable:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise HistoricalCandidateUnavailable("suspension-status candidate archive is invalid") from exc
+
+
 def _pytdx_candidate_file(env_name: str, default_name: str) -> Path:
     raw = os.getenv(env_name, "").strip()
     if not raw:
