@@ -486,7 +486,8 @@ def _fetch_index_daily_frame(index_code: str, freq: str, start_dt: datetime, end
     if freq == "1d":
         date_column = next((name for name in ("date", "日期", "时间", "day") if name in result.columns), None)
         latest_result_date = pd.to_datetime(result[date_column], errors="coerce").max() if date_column else pd.NaT
-        missing_volume = "volume" not in result.columns or result["volume"].isna().all()
+        volume_column = next((name for name in ("volume", "成交量") if name in result.columns), None)
+        missing_volume = volume_column is not None and result[volume_column].isna().all()
         if result.empty or missing_volume or (pd.notna(latest_result_date) and latest_result_date < pd.Timestamp(end_dt).normalize()):
             supplemental_frames: list[pd.DataFrame] = []
             if legacy_fetcher is not None:
