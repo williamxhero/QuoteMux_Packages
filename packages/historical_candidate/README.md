@@ -16,6 +16,8 @@
 
 `stocks.finance.pytdx_finance_info_source_native` 和 `stocks.corporate_actions.pytdx_xdxr_source_native` 分别读取 `QUOTEMUX_HISTORICAL_PYTDX_FINANCE_INFO_ROOT` 与 `QUOTEMUX_HISTORICAL_PYTDX_XDXR_ROOT` 下的 PyTDX 原始候选。前者保留 `raw_finance_info`、更新时间和目标日前标志，后者保留截至目标日的 `tdx_*` 股本字段、事件数量和原始单位提示。两者只供开发、诊断和回测，不映射正式财务或股本事实。
 
+`stocks.suspension_status.source_native` 使用 `QUOTEMUX_HISTORICAL_SUSPENSION_STATUS_CANDIDATE_ROOT` 显式指向带 sidecar JSON 的 status-panel CSV。调用 `get_stock_suspension_status_source_native_snapshot(trade_date, code="", codes="")` 返回所选沪深普通 A 股逐键的 Baostock 原始 `tradestatus`、候选解释及来源元数据。partial coverage 保留面板已知的 `pending`、`failed`、`empty`、`date_miss`、`unknown` 状态及空状态值；请求证券不在目标日面板时返回 `candidate_status=not_in_panel`。校验 panel SHA-256、唯一证券日和股票身份。它是离线、非合并候选，不进入正式 provider order、MarketHub coverage 或生产数据。
+
 ## 开发环境用法
 
 将 `QUOTEMUX_HISTORICAL_CANDIDATE_ROOT` 指向包含 `merged-candidate-v2/rows.json` 和 `manifest.json` 的归档根目录，再在开发 profile 的 `stocks.indicators.money_flow.snapshot` source order 中显式加入 `historical_candidate`。不要把它加入正式 backfill profile。直接调用 handler 也可用于离线回测，调用前会校验 `rows_sha256`。
