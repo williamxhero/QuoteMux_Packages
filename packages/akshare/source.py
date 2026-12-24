@@ -21,7 +21,7 @@ try:
 except Exception:
     curl_requests = None
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from functools import lru_cache
 import hashlib
 from io import StringIO
@@ -107,6 +107,10 @@ def _get_concept_fund_flow_snapshot() -> pd.DataFrame:
     return _call_ak(api_name, function, symbol="即时")
 
 
+def _shanghai_now() -> datetime:
+    return datetime.now(ZoneInfo("Asia/Shanghai"))
+
+
 SINA_INDEX_DAILY_URL = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
 SINA_INDEX_DAILY_DATALEN = 1970
 
@@ -159,6 +163,36 @@ def _money_text_to_float(value: object) -> float | None:
         text = text[:-1]
     number = pd.to_numeric(text, errors="coerce")
     return float(number) * multiplier if pd.notna(number) else None
+
+
+def _concept_money_to_yi(value: object) -> float | None:
+    if value is None or pd.isna(value):
+        return None
+    text = str(value).replace(",", "").strip()
+    if "%" in text:
+        return None
+    if text in {"", "-", "--", "None", "nan"}:
+        return None
+    if text.endswith("亿元"):
+        text = text[:-2]
+        multiplier = 1.0
+    elif text.endswith("万元"):
+        text = text[:-2]
+        multiplier = 0.0001
+    elif text.endswith("元"):
+        text = text[:-1]
+        multiplier = 0.00000001
+    elif text.endswith("亿"):
+        text = text[:-1]
+        multiplier = 1.0
+    elif text.endswith("万"):
+        text = text[:-1]
+        multiplier = 0.0001
+    else:
+        multiplier = 1.0
+    number = pd.to_numeric(text, errors="coerce")
+    converted = float(number) * multiplier if pd.notna(number) else None
+    return converted if converted is not None and isfinite(converted) else None
 
 
 def _int_value(value: object) -> int | None:
@@ -816,7 +850,20 @@ def get_trading_calendar(exchange: str, start_date: str, end_date: str, is_open:
     cache_path = build_cache_path("akshare", ["markets", "calendar", "trading"], {"exchange": exchange.lower()})
     cache_df = read_cache_frame(cache_path)
     if cache_df.empty:
-        fetched_df = _call_ak("tool_trade_date_hist_sina", ak.tool_trade_date_hist_sina)
+        calendar_api = next(
+            (
+                (api_name, getattr(ak, api_name, None))
+                for api_name in ("calendar_trade_date_hist_sina", "tool_trade_date_hist_sina")
+                if getattr(ak, api_name, None) is not None
+            ),
+            None,
+        )
+        if calendar_api is None:
+            raise AttributeError(
+                "AKShare lacks calendar_trade_date_hist_sina and tool_trade_date_hist_sina"
+            )
+        api_name, calendar_function = calendar_api
+        fetched_df = _call_ak(api_name, calendar_function)
         if fetched_df is not None and not fetched_df.empty:
             cache_df = fetched_df.copy()
             write_cache_frame(cache_path, cache_df)
@@ -1298,15 +1345,49 @@ def _snapshot_board_code_from_name(board_name: str, category: str) -> str:
     return str(matched.iloc[0]["board_code"])
 
 
+def _concept_snapshot_date(trade_date: str) -> str:
+    normalized = format_date_value(trade_date)
+    parsed = pd.to_datetime(normalized, errors="coerce")
+    if normalized == "" or pd.isna(parsed) or parsed.strftime("%Y-%m-%d") != normalized:
+        return ""
+    now = _shanghai_now()
+    if now.time() < time(9, 30) or normalized != now.strftime("%Y-%m-%d"):
+        return ""
+    for exchange in ("SSE", "SZSE"):
+        calendar = get_trading_calendar(exchange, normalized, normalized, True)
+        if not any(item.trade_date == normalized and item.is_open for item in calendar):
+            return ""
+    return normalized
+
+
+def _concept_snapshot_matches_date(result: pd.DataFrame, trade_date: str) -> bool:
+    for column in ("日期", "交易日期", "trade_date", "date"):
+        if column not in result.columns:
+            continue
+        for value in result[column].tolist():
+            normalized = format_date_value(value)
+            parsed = pd.to_datetime(normalized, errors="coerce")
+            if normalized == "" or pd.isna(parsed) or parsed.strftime("%Y-%m-%d") != trade_date:
+                return False
+    return True
+
+
 def get_board_daily_money_flow_snapshot(trade_date: str, scope: str, limit: int, offset: int) -> list[BoardMoneyFlowItem]:
     actual_scope = scope if scope in BOARD_CATEGORIES else "industry"
     if actual_scope == "concept":
+        actual_trade_date = _concept_snapshot_date(trade_date)
+        if actual_trade_date == "":
+            return []
         result = _get_concept_fund_flow_snapshot()
+        if _shanghai_now().date().isoformat() != actual_trade_date:
+            return []
     else:
+        actual_trade_date = format_date_value(trade_date) or datetime.now().strftime("%Y-%m-%d")
         result = _call_ak("stock_fund_flow_industry", ak.stock_fund_flow_industry, symbol="即时")
     if result is None or result.empty:
         return []
-    actual_trade_date = format_date_value(trade_date) or datetime.now().strftime("%Y-%m-%d")
+    if actual_scope == "concept" and not _concept_snapshot_matches_date(result, actual_trade_date):
+        return []
     items: list[BoardMoneyFlowItem] = []
     for _, row in result.iloc[offset: offset + limit].iterrows():
         board_name = str(row.get("行业", ""))
@@ -1318,9 +1399,21 @@ def get_board_daily_money_flow_snapshot(trade_date: str, scope: str, limit: int,
                 board_code=board_code,
                 trade_date=actual_trade_date,
                 scope=actual_scope,
-                inflow=_money_text_to_float(row.get("流入资金")),
-                outflow=_money_text_to_float(row.get("流出资金")),
-                net_inflow=_money_text_to_float(row.get("净额")),
+                inflow=(
+                    _concept_money_to_yi(row.get("流入资金"))
+                    if actual_scope == "concept"
+                    else _money_text_to_float(row.get("流入资金"))
+                ),
+                outflow=(
+                    _concept_money_to_yi(row.get("流出资金"))
+                    if actual_scope == "concept"
+                    else _money_text_to_float(row.get("流出资金"))
+                ),
+                net_inflow=(
+                    _concept_money_to_yi(row.get("净额"))
+                    if actual_scope == "concept"
+                    else _money_text_to_float(row.get("净额"))
+                ),
             )
         )
     return sorted(items, key=lambda item: (item.board_code, item.trade_date))
