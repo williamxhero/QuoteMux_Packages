@@ -92,6 +92,21 @@ def _call_ak(api_name: str, func, *args, **kwargs):
     return call_provider_api("akshare", api_name, func, *args, **kwargs)
 
 
+def _get_concept_fund_flow_snapshot() -> pd.DataFrame:
+    """Fetch the current concept money-flow table across AKShare renames."""
+    _require_available()
+    function = getattr(ak, "stock_fund_flow_concept_ths", None)
+    api_name = "stock_fund_flow_concept_ths"
+    if function is None:
+        function = getattr(ak, "stock_fund_flow_concept", None)
+        api_name = "stock_fund_flow_concept"
+    if function is None:
+        raise AttributeError(
+            "AKShare lacks stock_fund_flow_concept_ths and stock_fund_flow_concept"
+        )
+    return _call_ak(api_name, function, symbol="即时")
+
+
 SINA_INDEX_DAILY_URL = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
 SINA_INDEX_DAILY_DATALEN = 1970
 
@@ -1286,7 +1301,7 @@ def _snapshot_board_code_from_name(board_name: str, category: str) -> str:
 def get_board_daily_money_flow_snapshot(trade_date: str, scope: str, limit: int, offset: int) -> list[BoardMoneyFlowItem]:
     actual_scope = scope if scope in BOARD_CATEGORIES else "industry"
     if actual_scope == "concept":
-        result = _call_ak("stock_fund_flow_concept", ak.stock_fund_flow_concept, symbol="即时")
+        result = _get_concept_fund_flow_snapshot()
     else:
         result = _call_ak("stock_fund_flow_industry", ak.stock_fund_flow_industry, symbol="即时")
     if result is None or result.empty:
