@@ -486,7 +486,8 @@ def _fetch_index_daily_frame(index_code: str, freq: str, start_dt: datetime, end
     if freq == "1d":
         date_column = next((name for name in ("date", "日期", "时间", "day") if name in result.columns), None)
         latest_result_date = pd.to_datetime(result[date_column], errors="coerce").max() if date_column else pd.NaT
-        missing_volume = "volume" not in result.columns or result["volume"].isna().all()
+        volume_column = next((name for name in ("volume", "成交量") if name in result.columns), None)
+        missing_volume = volume_column is not None and result[volume_column].isna().all()
         if result.empty or missing_volume or (pd.notna(latest_result_date) and latest_result_date < pd.Timestamp(end_dt).normalize()):
             supplemental_frames: list[pd.DataFrame] = []
             if legacy_fetcher is not None:
@@ -514,30 +515,6 @@ def _fetch_index_daily_frame(index_code: str, freq: str, start_dt: datetime, end
     if result.empty:
         return pd.DataFrame()
 
-    # Tencent can return a valid historical prefix while stopping before the
-    # requested end date. Supplement that prefix from the existing Sina route
-    # so a stale successful response does not hide newer available rows.
-    if freq == "1d":
-        date_column = next((name for name in ("date", "日期", "时间") if name in result.columns), None)
-        latest_result_date = pd.to_datetime(result[date_column], errors="coerce").max() if date_column else pd.NaT
-        if pd.notna(latest_result_date) and latest_result_date < pd.Timestamp(end_dt).normalize():
-            supplemental_frames: list[pd.DataFrame] = []
-            if legacy_fetcher is not None:
-                try:
-                    supplemental = _call_ak("stock_zh_index_daily", legacy_fetcher, symbol=symbol)
-                    if supplemental is not None and not supplemental.empty:
-                        supplemental_frames.append(supplemental)
-                except Exception:
-                    pass
-            if renamed_fetcher is not None:
-                try:
-                    supplemental = _call_ak("index_zh_daily_sina", renamed_fetcher, symbol=symbol)
-                    if supplemental is not None and not supplemental.empty:
-                        supplemental_frames.append(supplemental)
-                except Exception:
-                    pass
-            if supplemental_frames:
-                result = pd.concat([result, *supplemental_frames], ignore_index=True)
     work = result.copy()
     work["index_code"] = normalize_index_code(index_code)
     date_column = next((name for name in ("date", "日期", "时间", "day") if name in work.columns), "date")
@@ -559,7 +536,7 @@ def _fetch_index_daily_frame(index_code: str, freq: str, start_dt: datetime, end
     request_start_dt = start_dt
     if _is_single_day_window(request_start_dt, end_dt):
         request_start_dt = request_start_dt - timedelta(days=10)
-    if freq == "1d":
+    if freq == "1d" and _is_single_day_window(start_dt, end_dt):
         # The endpoint returns history: keep its actual preceding session for
         # daily metrics even when a holiday puts it outside a short lookback.
         previous = work[work["trade_time"] < start_dt].sort_values("trade_time").tail(1)
