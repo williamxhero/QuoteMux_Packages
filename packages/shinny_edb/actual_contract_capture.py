@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import os
+from pathlib import Path
 from typing import Callable, Mapping
 from zoneinfo import ZoneInfo
 
@@ -25,6 +26,7 @@ from quotemux.infra.provider_runtime.core import call_provider_api
 
 
 EDB_KLINE_URL = "https://edb.shinnytech.com/md/kline"
+EVIDENCE_ROOT_ENV = "MHK_SHINNY_EDB_EVIDENCE_ROOT"
 SHINNY_EDB_PACKAGE_VERSION = "2026.8.25"
 _TIMESTAMP_CONTRACT = {
     "source_timezone": "Asia/Shanghai",
@@ -175,6 +177,18 @@ def _fetch_exact_csv(exchange: str, actual_contract: str, start_time: str, end_t
             timeout=_timeout_seconds(),
         )
         if response.status_code == 403:
+            root = os.getenv(EVIDENCE_ROOT_ENV, "").strip()
+            if root:
+                directory = Path(root) / datetime.now().strftime("%Y%m%dT%H%M%S%f")
+                directory.mkdir(parents=True, exist_ok=True)
+                manifest = {
+                    "request_params": {"period": 60, "symbol": symbol, "start_time": start_time, "end_time": end_time},
+                    "http_status": 403,
+                    "failure_class": "http_403_history_unavailable",
+                }
+                (directory / "manifest.json").write_text(
+                    json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
             raise ShinnyEdbHistoryUnavailableError(
                 f"shinny_edb HTTP 403 history unavailable for {symbol} {start_time}..{end_time}"
             )

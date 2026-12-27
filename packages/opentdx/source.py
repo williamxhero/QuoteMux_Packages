@@ -4,6 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import lru_cache
+import json
+import os
+from pathlib import Path
 from threading import local
 from zoneinfo import ZoneInfo
 
@@ -44,6 +47,20 @@ MINUTES_PER_TRADE_DAY = 242
 DAILY_FREQS = {"1d", "1w", "1mo"}
 _CLIENT_STATE = local()
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+EVIDENCE_ROOT_ENV = "MHK_OPENTDX_EVIDENCE_ROOT"
+
+
+def _write_request_evidence(code: str, outcome: str, error: Exception | None = None) -> None:
+    root = os.getenv(EVIDENCE_ROOT_ENV, "").strip()
+    if not root:
+        return
+    directory = Path(root) / datetime.now().strftime("%Y%m%dT%H%M%S%f")
+    directory.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, object] = {"api_name": "stock_kline", "code": code, "outcome": outcome}
+    if error is not None:
+        payload["error_type"] = type(error).__name__
+        payload["error"] = str(error)
+    (directory / "manifest.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 @dataclass(frozen=True)
@@ -433,8 +450,9 @@ def get_stock_quotes(
         if need_refresh:
             try:
                 fetched_df = _fetch_stock_intraday_frame(normalized_code, request_start_dt, request_end_dt, adjust) if intraday else _fetch_stock_daily_frame(normalized_code, freq, request_start_dt, request_end_dt, adjust)
-            except Exception:
+            except Exception as exc:
                 # 单只股票连接失败不能丢弃同批其他股票，缺口交给后续 provider 或下一轮补采。
+                _write_request_evidence(normalized_code, "request_error", exc)
                 fetched_df = pd.DataFrame()
             if freq == "1d":
                 fetched_df = daily_observations(fetched_df, normalized_code)
