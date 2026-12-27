@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from .._stock_rows import requested_stock_code
+from .._stock_scope import a_stock_market_for_code
 from .._daily_bars import daily_metrics, daily_observations, explicit_suspension, matching_daily_rows
 
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_datetime_range, latest_n_rows, merge_cache_frame, read_cache_frame, write_cache_frame
@@ -176,7 +177,7 @@ def get_current_stock_bars(codes: list[str], effective_now: str) -> CurrentStock
     attempts: list[CurrentBarNodeAttempt] = []
     for code in codes:
         normalized = normalize_stock_code(code)
-        if normalized == "":
+        if normalized == "" or a_stock_market_for_code(normalized) is None:
             continue
         try:
             frame = _fetch_stock_intraday_frame(normalized, target_naive, target_naive, "none")
