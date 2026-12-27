@@ -78,9 +78,10 @@ def _snapshot_dates(row: pd.Series) -> tuple[date, datetime | None] | None:
             return (trade_day, None) if trade_day is not None else None
         stamp = str(updated_value).strip()
         if "T" not in stamp and " " not in stamp:
-            if trade_day is None:
-                trade_day = _shanghai_datetime(stamp).date()
-            return trade_day, None
+            stamp_day = date.fromisoformat(format_date_value(stamp))
+            if trade_day is not None and trade_day != stamp_day:
+                return None
+            return stamp_day, None
         # eFinance builds the naive update timestamp with datetime.fromtimestamp, using local time.
         updated_at = datetime.fromisoformat(stamp).astimezone(SHANGHAI)
     except (ValueError, OverflowError):
@@ -103,16 +104,16 @@ def _snapshot_stock_code(row: pd.Series) -> str:
     }
     evidence["市场编号"] = evidence["市场编号"].removesuffix(".0")
     expected = {"市场类型": market_type, "市场编号": market_number, "行情ID": f"{market_number}.{code}"}
-    if any(value and value != expected[field] for field, value in evidence.items()):
+    if not any(evidence.values()) or any(value and value != expected[field] for field, value in evidence.items()):
         return ""
     return code
 
 
 def _fetch_stock_snapshot() -> pd.DataFrame:
     _require_available()
-    # efinance accepts ``None`` for the complete realtime table. Scope is
-    # enforced locally so provider labels cannot widen the A-share universe.
-    return _call_ef("stock.get_realtime_quotes", ef.stock.get_realtime_quotes, None)
+    # The explicit upstream label excludes the BSE stock filter that ``None``
+    # currently selects. Scope is still enforced locally on every returned row.
+    return _call_ef("stock.get_realtime_quotes", ef.stock.get_realtime_quotes, "沪深A股")
 
 
 def get_current_stock_price_snapshots(codes: list[str], effective_now: str) -> list[CurrentStockPriceSnapshot]:

@@ -4,14 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import lru_cache
-import json
-import os
-from pathlib import Path
 from threading import local
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from .._request_evidence import write_failure_manifest
 from .._stock_rows import requested_stock_code
 from .._stock_scope import a_stock_market_for_code
 from .._daily_bars import daily_metrics, daily_observations, explicit_suspension, matching_daily_rows
@@ -51,16 +49,10 @@ EVIDENCE_ROOT_ENV = "MHK_OPENTDX_EVIDENCE_ROOT"
 
 
 def _write_request_evidence(code: str, outcome: str, error: Exception | None = None) -> None:
-    root = os.getenv(EVIDENCE_ROOT_ENV, "").strip()
-    if not root:
-        return
-    directory = Path(root) / datetime.now().strftime("%Y%m%dT%H%M%S%f")
-    directory.mkdir(parents=True, exist_ok=True)
     payload: dict[str, object] = {"api_name": "stock_kline", "code": code, "outcome": outcome}
     if error is not None:
         payload["error_type"] = type(error).__name__
-        payload["error"] = str(error)
-    (directory / "manifest.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_failure_manifest(EVIDENCE_ROOT_ENV, payload)
 
 
 @dataclass(frozen=True)
@@ -193,8 +185,8 @@ def get_current_stock_bars(codes: list[str], effective_now: str) -> CurrentStock
     bars: list[NativeCurrentStockBar] = []
     attempts: list[CurrentBarNodeAttempt] = []
     for code in codes:
-        normalized = normalize_stock_code(code)
-        if normalized == "" or a_stock_market_for_code(normalized) is None:
+        normalized = requested_stock_code(code)
+        if not normalized or a_stock_market_for_code(normalized) is None:
             continue
         try:
             frame = _fetch_stock_intraday_frame(normalized, target_naive, target_naive, "none")
