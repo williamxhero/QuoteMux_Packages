@@ -665,13 +665,16 @@ def _complete_hl_minutes(code: str, quotes, trade_date: str, start_date: str, en
                 or bar.is_suspended is not False
                 or any(v is None or not isfinite(v) for v in (bar.open, bar.high, bar.low, bar.close, bar.volume, bar.amount))
                 or not (0 < bar.low <= bar.open <= bar.high and bar.low <= bar.close <= bar.high)
-                or bar.volume < 0 or bar.amount < 0):
+                or bar.volume < 0 or bar.amount < 0
+                or (bar.volume == 0) != (bar.amount == 0)):
             invalid.add(day)
             continue
         bucket[minute] = bar
+    # Empty intervals count toward session coverage but cannot establish a traded price.
     return [
         bucket[minute] for day, bucket in sorted(days.items())
-        if day not in invalid and len(bucket) == 240 for minute in sorted(bucket)
+        if day not in invalid and len(bucket) == 240
+        for minute in sorted(bucket) if bucket[minute].volume > 0
     ]
 
 
