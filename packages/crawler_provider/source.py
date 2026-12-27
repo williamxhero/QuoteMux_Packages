@@ -15,9 +15,16 @@ from .approved_members import (
     _member_stock_identity,
     concept_member_partition_path,
 )
+from .scope import is_in_scope_a_share
 
 
 DEFAULT_WAREHOUSE_ROOT = "/data/crawler-provider/data/warehouse"
+
+
+def _is_in_scope_a_share(code: object) -> bool:
+    """Compatibility predicate shared by every crawler warehouse reader."""
+
+    return is_in_scope_a_share(code)
 
 
 def _warehouse_root() -> Path:
@@ -228,6 +235,7 @@ def _limit_pool_items(trade_date: str) -> list[LimitOrderAmountItem]:
         )
         for row in rows
         if re.fullmatch(r"[0-9]{6}", str(row[2]).zfill(6))
+        and _is_in_scope_a_share(str(row[2]).zfill(6))
     ]
 
 
@@ -259,6 +267,8 @@ def get_limit_order_amount(*args: object) -> list[LimitOrderAmountItem]:
         code = str(row[2]).zfill(6)
         limit_side = _limit_side(row[1])
         if not re.fullmatch(r"[0-9]{6}", code):
+            continue
+        if not _is_in_scope_a_share(code):
             continue
         if limit_side == "up":
             order_price = _float_value(row[5])
@@ -404,6 +414,9 @@ def get_concept_members(concept_id: str, trade_date: str) -> list[BoardMemberIte
                 or str(row_concept_code).strip() != concept_code
             ):
                 raise ValueError("concept member partition row identity mismatch")
+            raw_stock_code = str(stock_code).strip().upper()
+            if raw_stock_code.split(".", 1)[0].startswith(("399", "000003")):
+                continue
             _, code, is_a_stock = _member_stock_identity(stock_code, *venues)
             if not is_a_stock:
                 continue

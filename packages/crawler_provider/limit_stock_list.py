@@ -2,9 +2,15 @@
 from __future__ import annotations
 
 import re
+import hashlib
+import json
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, urlsplit
 from typing import Literal, TypedDict
 
 from playwright.sync_api import Browser, Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
+
+from .scope import is_in_scope_a_share
 
 
 class LimitStock(TypedDict):
@@ -18,6 +24,80 @@ class LimitStockListResult(TypedDict):
 
 
 LimitStockType = Literal["limit_up", "limit_down"]
+
+
+def _filter_stock_rows(rows: list[LimitStock]) -> list[LimitStock]:
+    """Keep only ordinary Shanghai/Shenzhen A-share rows from crawler HTML."""
+
+    return [row for row in rows if is_in_scope_a_share(row.get("code", ""))]
+
+
+class _StockTableParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[list[str]] = []
+        self._cells: list[str] | None = None
+        self._text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in {"td", "th"}:
+            self._text = []
+            if self._cells is None:
+                self._cells = []
+
+    def handle_data(self, data: str) -> None:
+        if self._cells is not None:
+            self._text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in {"td", "th"} and self._cells is not None:
+            self._cells.append("".join(self._text).strip())
+            self._text = []
+        elif tag == "tr" and self._cells:
+            self.rows.append(self._cells)
+            self._cells = None
+
+
+def _extract_stock_rows_from_html(html: str) -> list[LimitStock] | None:
+    parser = _StockTableParser()
+    parser.feed(html)
+    rows = [row for row in parser.rows if len(row) >= 2 and row[0] != "代码"]
+    if not rows:
+        return None
+    return [{"code": row[0], "name": row[1]} for row in rows]
+
+
+def _write_failure_evidence(
+    output_root, url: str, stock_type: LimitStockType, page, response, error: Exception
+):
+    output = output_root / "limit-stock-failure"
+    output.mkdir(parents=True, exist_ok=True)
+    rendered = page.content().encode("utf-8")
+    raw = response.body()
+    (output / "rendered.html").write_bytes(rendered)
+    (output / "response.raw.html").write_bytes(raw)
+    query = parse_qs(urlsplit(url).query)
+    fragment = urlsplit(url).fragment
+    iframe_urls = page.locator("iframe").evaluate_all("frames => frames.map(frame => frame.src)")
+    status = "login_iframe_intercepted" if any("exaccount2.eastmoney.com" in value for value in iframe_urls) else "capture_failed"
+    rows = _extract_stock_rows_from_html(rendered.decode("utf-8", errors="replace"))
+    manifest = {
+        "request_params": {key: values[-1] for key, values in query.items()},
+        "url_fragment": fragment,
+        "http_status": response.status,
+        "final_url": response.url,
+        "encoding": "utf-8",
+        "raw_response_sha256": hashlib.sha256(raw).hexdigest(),
+        "failure_status": status,
+        "html_fallback_attempted": True,
+        "html_fallback_rows": len(rows or []),
+        "parse_rule": {"table_ready_selector": "table tbody tr"},
+        "stock_type": stock_type,
+        "error_type": type(error).__name__,
+    }
+    (output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return output
 
 LIMIT_UP_URL = "https://quote.eastmoney.com/ztb/detail"
 LIMIT_DOWN_URL = "https://quote.eastmoney.com/ztb/detail#type=dtgc"
@@ -62,9 +142,13 @@ def _crawl_one_pool(browser: Browser, url: str, stock_type: LimitStockType) -> l
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_selector("table tbody tr", timeout=30000)
         _load_all_rows(page, stock_type)
-        return _extract_stock_rows(page)
+        return _filter_stock_rows(_extract_stock_rows(page))
     finally:
         page.close()
+
+
+def _is_in_scope_a_share(code: object) -> bool:
+    return is_in_scope_a_share(code)
 
 
 def _load_all_rows(page: Page, stock_type: LimitStockType) -> None:
