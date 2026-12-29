@@ -89,7 +89,9 @@ def _archive_rows(root: Path) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for path in paths:
         manifest_path = path.with_name("manifest.json")
-        if not manifest_path.is_file():
+        if path.is_symlink() or not path.is_file():
+            raise HistoricalPartialCandidateUnavailable(f"candidate rows file is not regular: {path}")
+        if manifest_path.is_symlink() or not manifest_path.is_file():
             raise HistoricalPartialCandidateUnavailable(f"manifest.json missing beside {path}")
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
