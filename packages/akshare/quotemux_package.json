@@ -116,7 +116,7 @@
       "support_level": "native",
       "handler_name": "get_market_capital_flow",
       "mergeable": true,
-      "notes": "东方财富大盘资金流"
+      "notes": "东方财富 stock_market_fund_flow 直出沪深大盘主力净额，单位为元"
     },
     {
       "capability_id": "markets.participants.dragon_tiger",
@@ -387,6 +387,7 @@
     "provider",
     "http",
     "markets.events.news:shsz_stock_binding_v1",
+    "markets.indicators.main_capital_flow:shsz_native_net_cny_v1",
     "rankings.research.reports:shsz_ordinary_a_v1"
   ],
   "config_schema": [

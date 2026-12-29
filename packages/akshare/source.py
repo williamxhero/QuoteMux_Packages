@@ -1419,26 +1419,72 @@ def get_board_daily_money_flow_snapshot(trade_date: str, scope: str, limit: int,
     return sorted(items, key=lambda item: (item.board_code, item.trade_date))
 
 
+_MARKET_FLOW_VENUE_FIELDS = ("market", "exchange", "stock_market", "market_scope", "市场", "交易所", "所属市场", "所属交易所")
+_MARKET_FLOW_STOCK_FIELDS = ("ts_code", "stock_code", "stockCode", "股票代码", "证券代码")
+_NATIVE_SHSZ_MARKETS = {"", "ALL", "SHSZ", "SHSE,SZSE", "SSE,SZSE", "沪深", "沪深两市"}
+
+
+def _market_flow_day(value: object) -> str:
+    if value is pd.NaT:
+        return ""
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
+    text = str(value).strip()
+    try:
+        day = date.fromisoformat(text).isoformat()
+    except ValueError:
+        return ""
+    return day if text in {day, day.replace("-", "")} else ""
+
+
+def _market_flow_net_amount(value: object) -> float | None:
+    if pd.api.types.is_bool(value):
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return amount if isfinite(amount) else None
+
+
 def get_market_capital_flow(trade_date: str, start_date: str, end_date: str) -> list[MarketCapitalFlowItem]:
-    actual_start, actual_end = _date_window(trade_date, start_date, end_date, 120)
+    start = trade_date or start_date or end_date
+    end = trade_date or end_date or start_date
+    if start or end:
+        actual_start, actual_end = _market_flow_day(start), _market_flow_day(end)
+    else:
+        today = _shanghai_now().date()
+        actual_start, actual_end = (today - timedelta(days=120)).isoformat(), today.isoformat()
+    if not actual_start or not actual_end or actual_start > actual_end:
+        return []
+    if trade_date and any(bound and _market_flow_day(bound) != actual_start for bound in (start_date, end_date)):
+        return []
+
     result = _call_ak("stock_market_fund_flow", ak.stock_market_fund_flow)
     if result is None or result.empty:
         return []
-    items: list[MarketCapitalFlowItem] = []
+    daily_amounts: dict[str, set[float | None]] = {}
     for _, row in result.iterrows():
-        row_date = format_date_value(row.get("日期", ""))
-        if row_date < actual_start or row_date > actual_end:
+        row_date = _market_flow_day(row.get("日期"))
+        if not actual_start <= row_date <= actual_end:
             continue
-        items.append(
-            MarketCapitalFlowItem(
-                trade_date=row_date,
-                market="all",
-                main_inflow=None,
-                main_outflow=None,
-                net_inflow=_float_value(row.get("主力净流入-净额")),
-            )
-        )
-    return sorted(items, key=lambda item: (item.trade_date, item.market))
+        # stock_market_fund_flow is the combined Shanghai/Shenzhen endpoint.
+        markets = (_text_value(row.get(field)).strip().upper() for field in _MARKET_FLOW_VENUE_FIELDS)
+        if any(market not in _NATIVE_SHSZ_MARKETS for market in markets):
+            continue
+        stock_codes = (row.get(field) for field in _MARKET_FLOW_STOCK_FIELDS)
+        if any(not pd.api.types.is_scalar(code) or _text_value(code).strip() for code in stock_codes):
+            continue
+        amount = _market_flow_net_amount(row.get("主力净流入-净额"))
+        daily_amounts.setdefault(row_date, set()).add(amount)
+
+    items: list[MarketCapitalFlowItem] = []
+    for day, amounts in sorted(daily_amounts.items()):
+        if len(amounts) != 1 or None in amounts:
+            continue
+        amount, = amounts
+        items.append(MarketCapitalFlowItem(trade_date=day, market="all", main_inflow=None, main_outflow=None, net_inflow=amount))
+    return items
 
 
 def get_connect_capital_flow(trade_date: str, start_date: str, end_date: str) -> list[ConnectCapitalFlowItem]:
