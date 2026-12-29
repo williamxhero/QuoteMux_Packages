@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 from datetime import datetime, time, timedelta
+import hashlib
 import threading
 
 import pandas as pd
@@ -8,6 +9,7 @@ import pandas as pd
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_date_range, merge_cache_frame, read_cache_frame, write_cache_frame
 from platform_models import AuctionItem, BSECodeMappingItem, HKConnectTargetItem, ManagementRewardItem, NineTurnItem, RankingBrokerPickItem, RankingResearchReportItem, ResearchReportItem, StockAHComparisonItem, StockArchiveItem, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinanceIndicatorItem, StockManagerItem, StockPremarketItem, StockProfileItem, StockRiskFlagItem, SurveyItem
 from quotemux.infra.common import format_date_value, normalize_stock_code, split_csv, stock_code_to_ts
+from quotemux.source_packages.instance_context import current_source_instance
 from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE
 from .._stock_rows import AUCTION_CODE_FIELDS, STOCK_CODE_FIELDS, requested_stock_code, scoped_stock_row_code
 from ._connect_rows import connect_row_code
@@ -579,19 +581,44 @@ def get_management_rewards(code: str, start_date: str, end_date: str) -> list[Ma
     ]
 
 
-def _scoped_research_rows(frame: pd.DataFrame, code: str = "") -> pd.DataFrame:
+_RANKING_RESEARCH_SCOPE = "shsz_ordinary_a_v1"
+_REPORT_PAGE_SIZE = 2000  # Tushare caps report_rc at 3,000 rows per request.
+_REPORT_MAX_PAGES = 50
+_REPORT_COLUMNS = ("code", "report_date", "name", "institution", "analyst", "rating", "target_price", "title")
+_REPORT_KEYS = ("report_date", "code", "institution", "title")
+_RANK_REPORT_COLUMNS = (*_REPORT_KEYS, "name", "rating", "target_price")
+
+
+def _scoped_research_rows(frame: pd.DataFrame, code: str = "", *, require_ts_code: bool = False) -> pd.DataFrame:
     if frame.empty:
         return frame
+    if require_ts_code:
+        if "ts_code" not in frame:
+            return frame.iloc[:0]
+        ts_codes = frame["ts_code"].astype("string").str.strip().str.upper()
+        frame = frame.loc[ts_codes.str.endswith((".SH", ".SZ"), na=False)]
     work = frame.copy()
     work["code"] = [scoped_stock_row_code(row, STOCK_CODE_FIELDS, bound_code=code) for _, row in work.iterrows()]
     return work.loc[work["code"].ne("")].copy()
+
+
+def _ranking_cache_scope() -> dict[str, str]:
+    instance = current_source_instance()
+    instance_key = hashlib.sha256(instance.instance_id.encode("utf-8")).hexdigest() if instance else "direct"
+    return {"market_scope": _RANKING_RESEARCH_SCOPE, "source_instance": instance_key}
 
 
 def _fetch_report_frame(start_value: str, end_value: str, code: str) -> pd.DataFrame:
     kwargs: dict[str, object] = {"start_date": start_value, "end_date": end_value}
     if code:
         kwargs["ts_code"] = stock_code_to_ts(code)
-    work = _scoped_research_rows(query_frame("report_rc", **kwargs), code)
+    return _prepare_report_frame(query_frame("report_rc", **kwargs), start_value, end_value, code)
+
+
+def _prepare_report_frame(
+    frame: pd.DataFrame, start_value: str, end_value: str, code: str = "", *, require_ts_code: bool = False,
+) -> pd.DataFrame:
+    work = _scoped_research_rows(frame, code, require_ts_code=require_ts_code)
     if work.empty:
         return work
     if "report_date" not in work:
@@ -613,20 +640,7 @@ def _fetch_report_frame(start_value: str, end_value: str, code: str) -> pd.DataF
         work["rating"] = ""
     identities = (*STOCK_CODE_FIELDS, "exchange", "stock_market", "market", "交易所", "所属交易所", "市场", "所属市场")
     retained = [field for field in identities if field != "code" and field in work]
-    return work[["code", "report_date", "name", "institution", "analyst", "rating", "target_price", "title", *retained]]
-
-
-def _stock_name_map() -> dict[str, str]:
-    frames: list[pd.DataFrame] = []
-    for status in ("L", "D", "P"):
-        frame = read_cache_frame(build_cache_path("tushare", ["stocks", "catalog"], {"status": status}))
-        if not frame.empty and "name" in frame.columns:
-            scoped = _scoped_research_rows(frame)
-            frames.append(scoped[["code", "name"]])
-    if frames == []:
-        return {}
-    work = pd.concat(frames, ignore_index=True).dropna(subset=["code"]).drop_duplicates(subset=["code"], keep="last")
-    return {str(row["code"]): str(row["name"]) for _, row in work.iterrows() if pd.notna(row["name"]) and str(row["name"]) != ""}
+    return work[[*_REPORT_COLUMNS, *retained]]
 
 
 def get_research_reports(code: str, report_date: str, start_date: str, end_date: str) -> list[ResearchReportItem]:
@@ -665,57 +679,113 @@ def get_research_reports(code: str, report_date: str, start_date: str, end_date:
 def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, limit: int) -> list[RankingResearchReportItem]:
     if limit <= 0:
         return []
-    stock_names = _stock_name_map()
+    actual_start, actual_end = normalize_date_range(trade_date, start_date, end_date, 365)
+    if not cache_trade_day(actual_start) or not cache_trade_day(actual_end) or actual_start > actual_end:
+        return []
+
+    def scoped_reports(frame: pd.DataFrame) -> pd.DataFrame:
+        if frame.empty or not {*_RANK_REPORT_COLUMNS, "ts_code"}.issubset(frame.columns):
+            return frame.iloc[:0]
+        work = _scoped_research_rows(frame, require_ts_code=True)
+        work["report_date"] = work["report_date"].map(cache_trade_day)
+        work = work.loc[work["report_date"].between(actual_start, actual_end), [*_RANK_REPORT_COLUMNS, "ts_code"]].copy()
+        work["target_price"] = pd.to_numeric(work["target_price"], errors="coerce").replace(
+            [float("inf"), float("-inf")], float("nan"),
+        )
+        work = work.fillna({"name": "", "rating": "", "institution": "", "title": ""})
+        distinct = work.drop_duplicates(subset=list(_RANK_REPORT_COLUMNS))
+        if distinct.duplicated(subset=list(_REPORT_KEYS)).any():
+            raise RuntimeError("Tushare report_rc returned conflicting duplicate reports")
+        return distinct
+
+    reports = read_cached_once(
+        ["rankings", "research", "reports"],
+        {"start_date": actual_start, "end_date": actual_end, **_ranking_cache_scope()},
+        lambda: _fetch_ranking_report_frame(actual_start, actual_end),
+        cache_filter=scoped_reports,
+    )
+    if reports.empty:
+        return []
+    ranked = reports.sort_values(list(_REPORT_KEYS)).head(limit)
     return [
         RankingResearchReportItem(
-            trade_date=item.report_date,
-            code=item.code,
-            name=getattr(item, "name", "") or stock_names.get(item.code, ""),
-            institution=item.institution,
-            rating=item.rating,
-            target_price=item.target_price,
-            title=item.title,
+            trade_date=format_date_value(row["report_date"]),
+            code=row["code"],
+            name=row["name"],
+            institution=row["institution"],
+            rating=row["rating"],
+            target_price=float(row["target_price"]) if pd.notna(row["target_price"]) else None,
+            title=row["title"],
         )
-        for item in get_research_reports("", trade_date, start_date, end_date)[:limit]
+        for _, row in ranked.iterrows()
     ]
+
+
+def _fetch_ranking_report_frame(start_value: str, end_value: str) -> pd.DataFrame:
+    pages: list[pd.DataFrame] = []
+    seen_pages: set[tuple[int, ...]] = set()
+    for page in range(_REPORT_MAX_PAGES):
+        raw = query_frame(
+            "report_rc", require_result=True, start_date=start_value, end_date=end_value,
+            limit=_REPORT_PAGE_SIZE, offset=page * _REPORT_PAGE_SIZE,
+        )
+        if not raw.empty:
+            if not {"ts_code", "report_date"}.issubset(raw.columns) or len(raw) > _REPORT_PAGE_SIZE:
+                raise RuntimeError("Tushare report_rc returned an invalid page")
+            signature = tuple(sorted(pd.util.hash_pandas_object(raw, index=False)))
+            if signature in seen_pages:
+                raise RuntimeError("Tushare report_rc repeated a page")
+            seen_pages.add(signature)
+            pages.append(raw)
+        if len(raw) < _REPORT_PAGE_SIZE:
+            frame = pd.concat(pages, ignore_index=True) if pages else pd.DataFrame()
+            return _prepare_report_frame(frame, start_value, end_value, require_ts_code=True)
+    raise RuntimeError("Tushare report_rc pagination did not reach the last page")
 
 
 def get_rank_broker_monthly_picks(trade_month: str, limit: int) -> list[RankingBrokerPickItem]:
     if limit <= 0:
         return []
-    actual_month = trade_month.replace("-", "") if trade_month else datetime.now().strftime("%Y%m")
+    month = trade_month.strip() or datetime.now().strftime("%Y%m")
+    actual_month = month.replace("-", "")
+    iso_month = f"{actual_month[:4]}-{actual_month[4:]}"
+    if month not in {actual_month, iso_month} or len(actual_month) != 6 or not cache_trade_day(f"{actual_month}01"):
+        return []
 
     def scoped_month(frame: pd.DataFrame) -> pd.DataFrame:
-        rows = _scoped_research_rows(frame)
-        if "month" not in rows:
-            return rows
+        rows = _scoped_research_rows(frame, require_ts_code=True)
+        if rows.empty or "month" not in rows:
+            return rows.iloc[:0]
         months = rows["month"].astype("string").str.strip()
-        iso_month = f"{actual_month[:4]}-{actual_month[4:]}"
-        return rows.loc[months.isin((actual_month, iso_month))]
+        work = rows.loc[months.isin((actual_month, iso_month))].copy()
+        for field in ("name", "broker", "rating"):
+            work[field] = work[field].fillna("") if field in work else ""
+        fields = [field for field in ("code", "name", "broker", "rating", "recommend_count") if field in work]
+        distinct = work.drop_duplicates(subset=fields)
+        if distinct.duplicated(subset=["code", "broker"]).any():
+            raise RuntimeError("Tushare broker_recommend returned conflicting duplicate picks")
+        return distinct
 
     cache_df = read_cached_once(
         ["rankings", "research", "broker-monthly-picks"],
-        {"trade_month": actual_month, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE},
-        lambda: query_frame("broker_recommend", month=actual_month),
+        {"trade_month": actual_month, **_ranking_cache_scope()},
+        lambda: query_frame("broker_recommend", require_result=True, month=actual_month),
         cache_filter=scoped_month,
     )
     if cache_df.empty:
         return []
-    if "name" not in cache_df:
-        cache_df = cache_df.assign(name="")
-    fields = [field for field in ("code", "name", "broker", "rating", "recommend_count") if field in cache_df]
-    ranked = cache_df.drop_duplicates(subset=fields).sort_values("name", kind="stable").head(limit)
+    ranked = cache_df.sort_values(["name", "code", "broker"]).head(limit)
     items: list[RankingBrokerPickItem] = []
     for index, (_, row) in enumerate(ranked.iterrows(), start=1):
         items.append(
             RankingBrokerPickItem(
                 trade_month=actual_month,
                 code=str(row["code"]),
-                name=str(row["name"]) if "name" in cache_df.columns and pd.notna(row["name"]) else "",
-                institution=str(row["broker"]) if "broker" in cache_df.columns and pd.notna(row["broker"]) else "",
+                name=str(row["name"]),
+                institution=str(row["broker"]),
                 rank=index,
                 recommend_count=int(row["recommend_count"]) if "recommend_count" in cache_df.columns and pd.notna(row["recommend_count"]) else None,
-                rating=str(row["rating"]) if "rating" in cache_df.columns and pd.notna(row["rating"]) else "",
+                rating=str(row["rating"]),
             )
         )
     return items

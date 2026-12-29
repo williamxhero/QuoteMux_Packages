@@ -2587,16 +2587,49 @@ def get_research_reports(code: str, report_date: str, start_date: str, end_date:
 
 
 def _eastmoney_report_date_value(value: object) -> str:
-    actual_date = format_date_value(value)
-    if len(actual_date) == 10:
-        try:
-            return date.fromisoformat(actual_date).isoformat()
-        except ValueError:
-            return ""
-    parsed_date = pd.to_datetime(value, errors="coerce")
-    if pd.isna(parsed_date):
+    text = _text_value(value).strip()
+    try:
+        day = datetime.fromisoformat(text).date().isoformat()
+    except ValueError:
         return ""
-    return parsed_date.strftime("%Y-%m-%d")
+    if text in {day, day.replace("-", "")} or text.startswith((f"{day} ", f"{day}T")):
+        return day
+    return ""
+
+
+_EASTMONEY_REPORT_CODES = (*STOCK_CODE_FIELDS, "stockCode", "stock_code", "securityCode", "secuCode", "SECUCODE", "symbol")
+_EASTMONEY_REPORT_VENUES = {
+    "0": "SZSE", "深A": "SZSE", "SZ": "SZSE", "SZSE": "SZSE", "XSHE": "SZSE",
+    "深市": "SZSE", "深交所": "SZSE", "深圳证券交易所": "SZSE",
+    "1": "SHSE", "沪A": "SHSE", "SH": "SHSE", "SHSE": "SHSE", "SSE": "SHSE", "XSHG": "SHSE",
+    "沪市": "SHSE", "上交所": "SHSE", "上海证券交易所": "SHSE",
+}
+
+
+def _eastmoney_rank_report_code(row: dict[str, object]) -> str:
+    identity_row = row.copy()
+    venues = set()
+    for field in ("market", "exchange", "stock_market", "stockMarket", "marketCode", "exchangeCode"):
+        raw_venue = _text_value(row.get(field)).strip().upper()
+        if raw_venue:
+            venue = _EASTMONEY_REPORT_VENUES.get(raw_venue, raw_venue)
+            identity_row[field] = venue
+            venues.add(venue)
+    code = scoped_stock_row_code(identity_row, _EASTMONEY_REPORT_CODES)
+    expected = a_stock_market_for_code(code)
+    if not expected or venues - {expected}:
+        return ""
+    if venues or any("." in _text_value(row.get(field)) for field in _EASTMONEY_REPORT_CODES):
+        return code
+    return ""
+
+
+def _eastmoney_report_page_count(value: object) -> int:
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return int(value)
+    raise RuntimeError("Eastmoney research report response has invalid pagination metadata")
 
 
 def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, limit: int) -> list[RankingResearchReportItem]:
@@ -2623,44 +2656,57 @@ def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, l
         "pageNumber": "1",
     }
     items: dict[tuple[str, str, str, str], RankingResearchReportItem] = {}
-    seen_pages: set[str] = set()
+    seen_pages: set[tuple[str, ...]] = set()
     page = 1
-    total_page = 1
-    while page <= total_page and len(items) < limit:
+    total_pages: int | None = None
+    total_hits: int | None = None
+    rows_read = 0
+    while (total_pages is None or page <= total_pages) and len(items) < limit:
         params["pageNo"] = str(page)
         params["p"] = str(page)
         params["pageNum"] = str(page)
         params["pageNumber"] = str(page)
-        try:
-            response = call_provider_api("akshare", "stock_research_report_rank_em", requests.get,
-                                         "https://reportapi.eastmoney.com/report/list", params=params)
-            payload = response.json()
-        except (ValueError, requests.RequestException, TimeoutError):
-            break
+        response = call_provider_api("akshare", "stock_research_report_rank_em", requests.get,
+                                     "https://reportapi.eastmoney.com/report/list", params=params)
+        response.raise_for_status()
+        payload = response.json()
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-            break
-        try:
-            total_page = int(payload.get("TotalPage", total_page) or total_page)
-        except (TypeError, ValueError, OverflowError):
-            total_page = page
-        rows = [row for row in payload["data"] if isinstance(row, dict)]
-        page_identity = json.dumps(rows, sort_keys=True, ensure_ascii=False)
-        if not rows or page_identity in seen_pages:
-            break
+            raise RuntimeError(f"Eastmoney research report page {page} has invalid data")
+        declared_pages = _eastmoney_report_page_count(payload.get("TotalPage"))
+        declared_hits = _eastmoney_report_page_count(payload["hits"]) if "hits" in payload else None
+        if page == 1:
+            total_pages, total_hits = declared_pages, declared_hits
+        if declared_pages != total_pages or declared_hits != total_hits:
+            raise RuntimeError(f"Eastmoney research report pagination changed on page {page}")
+        rows = payload["data"]
+        if not rows and page == 1 and declared_pages in {0, 1} and declared_hits in {None, 0}:
+            return []
+        if not rows or page > declared_pages or not all(isinstance(row, dict) for row in rows):
+            raise RuntimeError(f"Eastmoney research report page {page} is incomplete")
+        rows_read += len(rows)
+        if total_hits is not None and (
+            rows_read > total_hits or (page == declared_pages) != (rows_read == total_hits)
+        ):
+            raise RuntimeError(f"Eastmoney research report row count disagrees on page {page}")
+        page_identity = tuple(sorted(json.dumps(row, sort_keys=True, ensure_ascii=False) for row in rows))
+        if page_identity in seen_pages:
+            raise RuntimeError(f"Eastmoney research report repeated page {page}")
         seen_pages.add(page_identity)
         for row in rows:
-            code = scoped_stock_row_code(row, (*STOCK_CODE_FIELDS, "stockCode"))
+            code = _eastmoney_rank_report_code(row)
             row_date = _eastmoney_report_date_value(row.get("publishDate", ""))
             if not code or not row_date or not _date_in_window(row_date, actual_start, actual_end):
                 continue
             institution = _text_value(row.get("orgSName", "")) or _text_value(row.get("orgName", ""))
             rating = _text_value(row.get("emRatingName", "")) or _text_value(row.get("sRatingName", ""))
             target_price = _float_value(row.get("indvAimPriceT"))
-            if target_price is None:
+            if target_price is None or not isfinite(target_price):
                 target_price = _float_value(row.get("indvAimPriceL"))
+            if target_price is not None and not isfinite(target_price):
+                target_price = None
             title = _text_value(row.get("title", ""))
             key = (row_date, code, institution, title)
-            items.setdefault(key, RankingResearchReportItem(
+            item = RankingResearchReportItem(
                 trade_date=row_date,
                 code=code,
                 name=_text_value(row.get("stockName", "")),
@@ -2668,7 +2714,9 @@ def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, l
                 rating=rating,
                 target_price=target_price,
                 title=title,
-            ))
+            )
+            if items.setdefault(key, item) != item:
+                raise RuntimeError(f"Eastmoney research report page {page} has conflicting duplicate reports")
             if len(items) == limit:
                 break
         page += 1

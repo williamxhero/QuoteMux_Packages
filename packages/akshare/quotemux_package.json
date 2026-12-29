@@ -386,7 +386,8 @@
   "capability_tags": [
     "provider",
     "http",
-    "markets.events.news:shsz_stock_binding_v1"
+    "markets.events.news:shsz_stock_binding_v1",
+    "rankings.research.reports:shsz_ordinary_a_v1"
   ],
   "config_schema": [
     {

@@ -676,7 +676,9 @@
     "http",
     "tushare",
     "markets.connect.active_top10:shsz_hk_legs_v1",
-    "stocks.reference.hk_connect_targets:shsz_hk_legs_v1"
+    "stocks.reference.hk_connect_targets:shsz_hk_legs_v1",
+    "rankings.research.reports:shsz_ordinary_a_v1",
+    "rankings.research.broker_monthly_picks:shsz_ordinary_a_v1"
   ],
   "config_schema": [
     {
