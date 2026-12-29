@@ -64,8 +64,10 @@ def _candidate_file() -> Path:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable("QUOTEMUX_HISTORICAL_CANDIDATE_ROOT must be absolute")
+    if root.is_symlink():
+        raise HistoricalCandidateUnavailable("historical candidate root must not be a symlink")
     path = root if root.is_file() else root / "merged-candidate-v2" / "rows.json"
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise HistoricalCandidateUnavailable(f"candidate rows file is unavailable: {path}")
     return path
 
