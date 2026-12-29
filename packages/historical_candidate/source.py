@@ -284,13 +284,15 @@ def _daily_candidate_root() -> Path:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable("QUOTEMUX_HISTORICAL_DAILY_CANDIDATE_ROOT must be absolute")
+    if root.is_symlink():
+        raise HistoricalCandidateUnavailable("historical daily candidate root must not be a symlink")
     return root
 
 
 def _daily_candidate_file() -> Path:
     root = _daily_candidate_root()
     path = root if root.is_file() else root / "rows.json"
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise HistoricalCandidateUnavailable(f"daily candidate rows file is unavailable: {path}")
     return path
 
@@ -298,17 +300,17 @@ def _daily_candidate_file() -> Path:
 def _daily_candidate_file_for_date(trade_date: str) -> Path | None:
     """Resolve either a single-date archive or a date-partitioned batch root."""
     root = _daily_candidate_root()
-    if root.is_file():
+    if root.is_file() and not root.is_symlink():
         return root
     single = root / "rows.json"
-    if single.is_file():
+    if not single.is_symlink() and single.is_file():
         return single
     normalized = _iso_date(trade_date)
     if not normalized:
         return None
     for directory_name in (normalized, normalized.replace("-", "")):
         path = root / directory_name / "rows.json"
-        if path.is_file():
+        if not path.is_symlink() and path.is_file():
             return path
     return None
 
@@ -322,8 +324,10 @@ def _intraday_candidate_file() -> Path:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable("historical intraday candidate root must be absolute")
+    if root.is_symlink():
+        raise HistoricalCandidateUnavailable("historical intraday candidate root must not be a symlink")
     path = root if root.is_file() else root / "rows.json"
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise HistoricalCandidateUnavailable(f"intraday candidate rows file is unavailable: {path}")
     return path
 
@@ -443,6 +447,8 @@ def _index_candidate_file() -> Path:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable("historical index candidate root must be absolute")
+    if root.is_symlink():
+        raise HistoricalCandidateUnavailable("historical index candidate root must not be a symlink")
     candidates = [root if root.is_file() else root / "rows.json"]
     for candidate_dir in _INDEX_CANDIDATE_DIRS:
         candidates.extend(
@@ -452,7 +458,7 @@ def _index_candidate_file() -> Path:
             )
         )
     for path in candidates:
-        if path.is_file():
+        if not path.is_symlink() and path.is_file():
             return path
     raise HistoricalCandidateUnavailable(f"index candidate rows file is unavailable: {candidates[0]}")
 
@@ -564,9 +570,11 @@ def _adj_factor_candidate_file() -> Path:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable("historical adjustment-factor root must be absolute")
+    if root.is_symlink():
+        raise HistoricalCandidateUnavailable("historical adjustment-factor root must not be a symlink")
     candidates = [root if root.is_file() else root / "rows.json"]
     for path in candidates:
-        if path.is_file():
+        if not path.is_symlink() and path.is_file():
             return path
     raise HistoricalCandidateUnavailable(f"adjustment-factor candidate rows file is unavailable: {candidates[0]}")
 
@@ -580,8 +588,10 @@ def _transaction_candidate_file() -> Path:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable("historical transaction candidate root must be absolute")
+    if root.is_symlink():
+        raise HistoricalCandidateUnavailable("historical transaction candidate root must not be a symlink")
     path = root if root.is_file() else root / "rows.json"
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise HistoricalCandidateUnavailable(f"transaction candidate rows file is unavailable: {path}")
     return path
 
