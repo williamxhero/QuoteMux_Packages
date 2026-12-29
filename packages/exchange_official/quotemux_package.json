@@ -4,6 +4,7 @@
   "source_name": "exchange_official",
   "display_name": "Official exchange lifecycle observations",
   "description": "Explicitly scoped SHSE/SZSE L/P/D observations and independently approved official equity calendars. The provider also retains the BSE's 2025 code mappings.",
+  "enabled_by_default": true,
   "capabilities": [
     {
       "capability_id": "stocks.reference.bse_code_mappings",

@@ -4,6 +4,7 @@
   "source_name": "historical-candidate-archive",
   "display_name": "Historical Candidate Archive",
   "description": "读取显式配置的历史候选归档，供开发和回测诊断使用。不是正式来源。",
+  "enabled_by_default": true,
   "capabilities": [
     {
       "capability_id": "stocks.quotes.intraday",
