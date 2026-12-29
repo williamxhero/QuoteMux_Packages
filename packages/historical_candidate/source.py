@@ -764,10 +764,14 @@ def _load_adj_factor_rows(path: Path) -> list[dict[str, Any]]:
 
 
 def _load_rows(path: Path, trade_date: str) -> list[dict[str, Any]]:
+    if path.is_symlink() or not path.is_file():
+        raise HistoricalCandidateUnavailable("candidate rows file is not regular")
     data = path.read_bytes()
     # Keep a stable content identity in the error context for audit logs.
     digest = hashlib.sha256(data).hexdigest()
     manifest_path = path.with_name("manifest.json")
+    if manifest_path.is_symlink():
+        raise HistoricalCandidateUnavailable("candidate manifest must not be a symlink")
     if manifest_path.is_file():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
