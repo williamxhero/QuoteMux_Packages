@@ -345,25 +345,25 @@ def _akshare_stock_symbol(code: str) -> str:
 def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -> list[AdjFactorItem]:
     del base_date
     normalized_code = requested_stock_code(code)
-    if not normalized_code or not normalized_code.startswith(("2", "9")):
+    if not normalized_code:
         return []
     start_value = format_date_value(start_date)
     end_value = format_date_value(end_date)
-    if start_value == "" or end_value == "":
+    if start_value == "" or end_value == "" or start_value > end_value:
         return []
     symbol = _akshare_stock_symbol(normalized_code)
     try:
         daily = _call_ak(
-            "stock_zh_b_daily",
-            ak.stock_zh_b_daily,
+            "stock_zh_a_daily",
+            ak.stock_zh_a_daily,
             symbol=symbol,
             start_date=start_value.replace("-", ""),
             end_date=end_value.replace("-", ""),
             adjust="",
         )
         factors = _call_ak(
-            "stock_zh_b_daily_hfq_factor",
-            ak.stock_zh_b_daily,
+            "stock_zh_a_daily_hfq_factor",
+            ak.stock_zh_a_daily,
             symbol=symbol,
             start_date=start_value.replace("-", ""),
             end_date=end_value.replace("-", ""),
@@ -373,14 +373,22 @@ def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -
         return []
     if daily is None or daily.empty or factors is None or factors.empty:
         return []
-    daily_dates = pd.to_datetime(daily["date"] if "date" in daily.columns else daily.index, errors="coerce")
+    if not {"date", "hfq_factor"}.issubset(factors.columns):
+        return []
+    if "date" not in daily and not isinstance(daily.index, pd.DatetimeIndex):
+        return []
+    daily_dates = pd.to_datetime(daily["date"] if "date" in daily else daily.index, errors="coerce")
     factor_work = factors.copy()
     factor_work["date"] = pd.to_datetime(factor_work["date"], errors="coerce")
     factor_work["adj_factor"] = pd.to_numeric(factor_work["hfq_factor"], errors="coerce")
-    factor_work = factor_work.dropna(subset=["date", "adj_factor"]).sort_values("date")
+    factor_work = factor_work.dropna(subset=["date"]).sort_values("date")
     if factor_work.empty:
         return []
     daily_work = pd.DataFrame({"date": daily_dates}).dropna().sort_values("date")
+    daily_work = daily_work.loc[daily_work["date"].between(start_value, end_value)].drop_duplicates()
+    # A conflicting or invalid effective factor must not carry an older value forward.
+    factor_work = factor_work.drop_duplicates(subset=["date", "adj_factor"])
+    factor_work.loc[factor_work["date"].duplicated(keep=False), "adj_factor"] = float("nan")
     merged = pd.merge_asof(
         daily_work,
         factor_work[["date", "adj_factor"]],
@@ -394,6 +402,7 @@ def get_adj_factors(code: str, start_date: str, end_date: str, base_date: str) -
             adj_factor=float(row["adj_factor"]),
         )
         for _, row in merged.iterrows()
+        if 0 < row["adj_factor"] < float("inf")
     ]
 
 
