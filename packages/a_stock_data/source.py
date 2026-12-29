@@ -169,6 +169,8 @@ def _cached_package(ymd: str) -> tuple[str, bytes]:
     cache_dir = Path(os.getenv("QUOTEMUX_A_STOCK_DATA_CACHE", Path.home() / ".cache" / "quotemux" / "a_stock_data"))
     cache_dir.mkdir(parents=True, exist_ok=True)
     target = cache_dir / f"{ymd}.zip"
+    if target.is_symlink():
+        raise RuntimeError(f"TDX cache path must not be a symlink: {target.name}")
     if target.is_file():
         return url, target.read_bytes()
     _url, content = _fetch_package(ymd)
