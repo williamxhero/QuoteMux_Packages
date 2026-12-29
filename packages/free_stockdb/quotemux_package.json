@@ -4,6 +4,7 @@
   "source_name": "free_stockdb",
   "display_name": "free-stockdb",
   "description": "通过本地 free-stockdb MessagePack HTTP API 提供沪深普通 A 股显式历史日线。",
+  "enabled_by_default": true,
   "capabilities": [
     {
       "capability_id": "stocks.quotes.daily",

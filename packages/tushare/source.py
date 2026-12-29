@@ -6,6 +6,7 @@ import hashlib
 import math
 import re
 import threading
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -16,7 +17,7 @@ from quotemux.source_packages.instance_context import current_config_value, curr
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES, intraday_quote_cache_needs_refresh
 from platform_models import AdjFactorItem, BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, BSECodeMappingItem, ExpressItem, ForecastItem, IndexCatalogItem, IndexMemberItem, IndexQuoteItem, MarketCapitalFlowItem, NameHistoryItem, ShareholderChangeItem, StockBasicInfo, StockFinancialStatementItem, StockMarginItem, StockMoneyFlowItem, StockQuoteItem, TechnicalFactorItem, TradingCalendarItem, TradingSessionItem
 from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts
-from .._stock_rows import STOCK_CODE_FIELDS, requested_stock_codes, scoped_stock_row_code
+from .._stock_rows import STOCK_CODE_FIELDS, requested_stock_codes, scoped_constituent_code, scoped_stock_row_code
 from .._stock_scope import member_index_code
 from .helpers import constituent_code
 from .rate_limit import call_tushare_api
@@ -551,7 +552,7 @@ def _board_category_from_code(board_code: str) -> str:
 
 
 def _fetch_board_catalog_frame(index_type: str) -> pd.DataFrame:
-    pro = get_ts_pro()
+    pro = get_ts_pro(instance_only=True)
     if pro is None:
         return pd.DataFrame()
     try:
@@ -2375,7 +2376,7 @@ def get_board_money_flow(board_code: str, trade_date: str, start_date: str, end_
 
 _MARKET_FLOW_BUY = ("buy_elg_amount", "buy_lg_amount")
 _MARKET_FLOW_SELL = ("sell_elg_amount", "sell_lg_amount")
-_MARKET_FLOW_FIELDS = ["trade_date", "market", "main_inflow", "main_outflow", "net_inflow"]
+_MARKET_FLOW_STOCK_FIELDS = ("ts_code", "stock_code", "stockCode", "股票代码", "证券代码")
 _NATIVE_SHSZ_LABELS = {"", "ALL", "SHSZ", "SHSE,SZSE", "SSE,SZSE", "沪深", "沪深两市"}
 _STOCK_MONEY_FLOW_ROW_LIMIT = 6000
 
@@ -2430,7 +2431,7 @@ def _market_stock_gross_flows(pro: object, day: str) -> tuple[float | None, floa
     selected = selected.loc[selected["code_key"].ne("")]
     if selected.empty:
         return None, None
-    shanghai = selected["code_key"].str.startswith(("5", "6", "900"))
+    shanghai = selected["code_key"].str.startswith("6")
     if not shanghai.any() or shanghai.all():
         return None, None
     directions = pd.DataFrame({
@@ -2442,6 +2443,7 @@ def _market_stock_gross_flows(pro: object, day: str) -> tuple[float | None, floa
         return None, None
 
     def whole_direction(field: str) -> float | None:
+        # moneyflow stock amounts are reported in units of 10,000 yuan.
         total = sum(float(value) for value in directions[field]) * 10_000
         return total if math.isfinite(total) else None
 
@@ -2450,114 +2452,55 @@ def _market_stock_gross_flows(pro: object, day: str) -> tuple[float | None, floa
 
 def _native_shsz_market_rows(frame: pd.DataFrame) -> pd.Series:
     usable = pd.Series(True, index=frame.index, dtype=bool)
-    for field in ("market", "exchange", "stock_market"):
+    for field in ("market", "exchange", "stock_market", "market_scope", "市场", "交易所", "所属市场", "所属交易所"):
         if field in frame:
             labels = frame[field].astype("string").fillna("").str.strip().str.upper()
             usable &= labels.isin(_NATIVE_SHSZ_LABELS)
+    for field in _MARKET_FLOW_STOCK_FIELDS:
+        if field in frame:
+            codes = frame[field].astype("string").fillna("").str.strip()
+            usable &= codes.eq("")
     return usable
 
 
-def _fetch_market_capital_flow_frame(start_value: str, end_value: str) -> pd.DataFrame:
-    start, end = _market_flow_day(start_value), _market_flow_day(end_value)
+def get_market_capital_flow(trade_date: str, start_date: str, end_date: str) -> list[MarketCapitalFlowItem]:
+    actual_start = trade_date or start_date or end_date
+    actual_end = trade_date or end_date or start_date
+    if not actual_start and not actual_end:
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        actual_end = today.isoformat()
+        actual_start = (today - timedelta(days=30)).isoformat()
+    start, end = _market_flow_day(actual_start), _market_flow_day(actual_end)
     if not start or not end or start > end:
-        return pd.DataFrame()
-    pro = get_ts_pro()
-    if pro is None:
-        return pd.DataFrame()
+        return []
+    if trade_date and any(bound and _market_flow_day(bound) != start for bound in (start_date, end_date)):
+        return []
+
+    pro = get_ts_pro(instance_only=True)
     fetcher = getattr(pro, "moneyflow_mkt_dc", None)
     if fetcher is None:
-        return pd.DataFrame()
-    try:
-        df = call_tushare_api("moneyflow_mkt_dc", fetcher, start_date=start.replace("-", ""),
-                              end_date=end.replace("-", ""))
-    except Exception:
-        return pd.DataFrame()
+        return []
+
+    # moneyflow_mkt_dc reports the native Shanghai/Shenzhen net amount in yuan.
+    df = call_tushare_api("moneyflow_mkt_dc", fetcher, start_date=start.replace("-", ""), end_date=end.replace("-", ""))
     if df is None or df.empty or "trade_date" not in df:
-        return pd.DataFrame()
+        return []
     work = df.loc[_native_shsz_market_rows(df)].copy()
     work["trade_date"] = work["trade_date"].map(_market_flow_day)
     work = work.loc[work["trade_date"].between(start, end)]
-    work = work[["trade_date"]].assign(net_inflow=_native_flow_numbers(work, "net_amount"))
-    work = work.drop_duplicates()
-    work["market"] = "all"
-    work = work.loc[~work["trade_date"].duplicated(keep=False)].reset_index(drop=True)
-    # moneyflow_mkt_dc exposes net balances by band. Gross directions come from moneyflow only.
-    totals = [_market_stock_gross_flows(pro, day) for day in work["trade_date"]]
-    work[["main_inflow", "main_outflow"]] = pd.DataFrame(totals, index=work.index, columns=["main_inflow", "main_outflow"])
-    return work[_MARKET_FLOW_FIELDS].dropna(subset=["main_inflow", "main_outflow", "net_inflow"], how="all")
+    work = work[["trade_date"]].assign(net_inflow=_native_flow_numbers(work, "net_amount")).drop_duplicates()
+    work = work.loc[~work["trade_date"].duplicated(keep=False)].dropna(subset=["net_inflow"])
 
-
-def _market_capital_flow_cache_needs_fetch(cache_df: pd.DataFrame, start_value: str, end_value: str) -> bool:
-    filtered_df = filter_frame_by_date_range(cache_df, "trade_date", start_value, end_value)
-    required_columns = {"trade_date", "market", "main_inflow", "main_outflow", "net_inflow"}
-    if filtered_df.empty or not required_columns.issubset(filtered_df.columns):
-        return True
-    return bool(filtered_df[["main_inflow", "main_outflow", "net_inflow"]].isna().any().any())
-
-
-def _usable_market_flow_cache(frame: pd.DataFrame) -> pd.DataFrame:
-    if frame.empty or not set(_MARKET_FLOW_FIELDS).issubset(frame.columns):
-        return pd.DataFrame()
-    cached = frame[_MARKET_FLOW_FIELDS].copy()
-    cached["trade_date"] = cached["trade_date"].map(_market_flow_day)
-    has_market_scope = cached["market"].eq("all").fillna(False) & _native_shsz_market_rows(frame)
-    bad_dates = cached.loc[~has_market_scope, "trade_date"]
-    cached = cached.loc[cached["trade_date"].ne("") & ~cached["trade_date"].isin(bad_dates)].copy()
-    for field in _MARKET_FLOW_FIELDS[2:]:
-        cached[field] = _native_flow_numbers(cached, field)
-        if field != "net_inflow":
-            cached[field] = cached[field].where(cached[field].ge(0))
-    cached = cached.drop_duplicates()
-    return cached.loc[~cached["trade_date"].duplicated(keep=False)]
-
-
-def get_market_capital_flow(trade_date: str, start_date: str, end_date: str) -> list[MarketCapitalFlowItem]:
-    actual_start = trade_date or start_date
-    actual_end = trade_date or end_date
-    if not actual_start and not actual_end:
-        actual_end = datetime.now().strftime(DATE_FORMAT)
-        actual_start = (datetime.now() - timedelta(days=30)).strftime(DATE_FORMAT)
-    elif not actual_start:
-        actual_start = actual_end
-    elif not actual_end:
-        actual_end = actual_start
-    actual_start, actual_end = _market_flow_day(actual_start), _market_flow_day(actual_end)
-    if not actual_start or not actual_end or actual_start > actual_end:
-        return []
-    cache_path = build_cache_path("tushare", ["markets", "indicators", "main-capital-flow"], {"market": "shsz-v1"})
-    cache_df = _usable_market_flow_cache(read_cache_frame(cache_path))
-    missing_ranges = plan_missing_ranges(cache_df, "trade_date", actual_start, actual_end, "day")
-    fetched_frames: list[pd.DataFrame] = []
-    for missing_start, missing_end in missing_ranges:
-        fetched_df = _fetch_market_capital_flow_frame(missing_start, missing_end)
-        if not fetched_df.empty:
-            fetched_frames.append(fetched_df)
-    if cache_df.empty and not fetched_frames:
-        fetched_df = _fetch_market_capital_flow_frame(actual_start, actual_end)
-        if not fetched_df.empty:
-            fetched_frames.append(fetched_df)
-    if not fetched_frames and _market_capital_flow_cache_needs_fetch(cache_df, actual_start, actual_end):
-        fetched_df = _fetch_market_capital_flow_frame(actual_start, actual_end)
-        if not fetched_df.empty:
-            fetched_frames.append(fetched_df)
-    if fetched_frames:
-        fetched = _usable_market_flow_cache(pd.concat(fetched_frames, ignore_index=True))
-        merged_cache = merge_cache_frame(cache_df, fetched, ["trade_date", "market"], ["trade_date"])
-        write_cache_frame(cache_path, merged_cache)
-        cache_df = merged_cache
-    filtered_df = filter_frame_by_date_range(cache_df, "trade_date", actual_start, actual_end)
-    if filtered_df.empty or "trade_date" not in filtered_df.columns:
-        return []
-    filtered_df = filtered_df.drop_duplicates(subset=["trade_date", "market"], keep="last")
     items: list[MarketCapitalFlowItem] = []
-    for _, row in filtered_df.sort_values("trade_date").iterrows():
+    for row in work.sort_values("trade_date").itertuples(index=False):
+        main_inflow, main_outflow = _market_stock_gross_flows(pro, row.trade_date)
         items.append(
             MarketCapitalFlowItem(
-                trade_date=str(row["trade_date"]),
-                market=str(row["market"]),
-                main_inflow=float(row["main_inflow"]) if pd.notna(row["main_inflow"]) else None,
-                main_outflow=float(row["main_outflow"]) if pd.notna(row["main_outflow"]) else None,
-                net_inflow=float(row["net_inflow"]) if pd.notna(row["net_inflow"]) else None,
+                trade_date=row.trade_date,
+                market="all",
+                main_inflow=main_inflow,
+                main_outflow=main_outflow,
+                net_inflow=float(row.net_inflow),
             )
         )
     return items
@@ -2719,7 +2662,271 @@ def get_stock_financial_statements(
             )
     return items
 
-def get_concept_catalog(category: str, market: str, status: str, limit: int, offset: int):
+
+def _alias_date(value):
+    text = str(value).strip().replace("-", "")
+    return text if re.fullmatch(r"[0-9]{8}", text) else ""
+
+
+def _alias_catalog(category, market, status, limit, offset, trade_date):
+    sources = {
+        "ths": ("ths_index", _tushare_ths_catalog),
+        "dc": ("dc_index", _tushare_dc_catalog),
+        "tdx": ("tdx_index", _tushare_tdx_catalog),
+        "kpl": ("kpl_concept_cons", _tushare_kpl_catalog),
+    }
+    if category not in {"", "concept"} or market not in sources or not _alias_date(trade_date):
+        return []
+    api, builder = sources[market]
+    frame = builder(api, trade_date)
+    if frame.empty:
+        return []
+    frame = _catalog_frame_with_dates(frame, trade_date)
+    if status:
+        frame = frame[frame["status"] == status]
+    return [
+        BoardCatalogItem(board_code=str(row.board_code), board_name=str(row.board_name), category="concept",
+                         market=market, status=str(row.status), start_date=row.start_date, end_date=row.end_date)
+        for row in frame.sort_values("board_code").iloc[offset:offset + limit].itertuples()
+    ]
+
+
+def _alias_members(board_code, trade_date, board_type):
+    if not _alias_date(trade_date):
+        return []
+    if board_type == "kpl":
+        frame = _tushare_kpl_members("kpl_concept_cons", board_code, trade_date)
+    elif board_type in {"ths", "dc", "tdx"}:
+        frame = _tushare_standard_members(f"{board_type}_member", board_code, trade_date)
+    else:
+        return []
+    if frame.empty:
+        return []
+    return [BoardMemberItem(board_code=board_code, code=row.code, name=row.name)
+            for row in frame.sort_values("code").itertuples() if row.code]
+
+
+def _tushare_ths_catalog(api_name: str, trade_date: str):
+    del trade_date
+    frames = [_load_board_catalog_frame(index_type) for index_type in ("N", "I")]
+    frames = [frame for frame in frames if not frame.empty]
+    if frames == []:
+        return pd.DataFrame()
+    work = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["board_code"], keep="last")
+    work = work[work["category"] == "concept"].copy()
+    work = work.rename(columns={"name": "board_name"})
+    for column in ("start_date", "list_date", "end_date"):
+        if column not in work.columns:
+            work[column] = ""
+    work["start_date"] = work["start_date"].fillna("").astype(str)
+    work.loc[work["start_date"] == "", "start_date"] = work["list_date"].fillna("").astype(str)
+    work["end_date"] = work["end_date"].fillna("").astype(str)
+    return work[["board_code", "board_name", "status", "start_date", "end_date"]]
+
+
+def _tushare_dc_catalog(api_name: str, trade_date: str):
+    pro = get_ts_pro(instance_only=True)
+    if pro is None:
+        return pd.DataFrame()
+    try:
+        frame = call_tushare_api(api_name, getattr(pro, api_name), trade_date=_to_tushare_date(trade_date))
+    except Exception:
+        return pd.DataFrame()
+    return _standard_tushare_catalog_frame(frame, "DC", ("概念板块", "题材股"))
+
+
+def _tushare_tdx_catalog(api_name: str, trade_date: str):
+    pro = get_ts_pro(instance_only=True)
+    if pro is None:
+        return pd.DataFrame()
+    try:
+        frame = call_tushare_api(api_name, getattr(pro, api_name), trade_date=_to_tushare_date(trade_date))
+    except Exception:
+        return pd.DataFrame()
+    return _standard_tushare_catalog_frame(frame, "TDX", ("概念板块",))
+
+
+def _tushare_kpl_catalog(api_name: str, trade_date: str):
+    frame = _tushare_kpl_raw_frame(api_name, trade_date)
+    list_frame = _tushare_kpl_list_theme_frame(trade_date)
+    frames = []
+    if not frame.empty:
+        work = frame[["ts_code", "name"]].drop_duplicates(subset=["ts_code"], keep="last").copy()
+        work["board_code"] = work["ts_code"].fillna("").astype(str).str.upper()
+        work["board_name"] = work["name"].fillna("").astype(str)
+        work["status"] = "active"
+        work["start_date"] = ""
+        work["end_date"] = ""
+        frames.append(work[["board_code", "board_name", "status", "start_date", "end_date"]])
+    if not list_frame.empty:
+        frames.append(list_frame[["board_code", "board_name", "status", "start_date", "end_date"]].drop_duplicates(subset=["board_code"], keep="last"))
+    if frames == []:
+        return pd.DataFrame()
+    work = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["board_code"], keep="last")
+    work = work[(work["board_code"] != "") & (work["board_name"] != "")]
+    return work[["board_code", "board_name", "status", "start_date", "end_date"]]
+
+
+def _catalog_frame_with_dates(frame, trade_date: str):
+    work = frame.copy()
+    for column in ("start_date", "end_date"):
+        if column not in work.columns:
+            work[column] = ""
+    work["start_date"] = work["start_date"].fillna("").astype(str).map(_alias_date)
+    work["end_date"] = work["end_date"].fillna("").astype(str).map(_alias_date)
+    return work
+
+
+def _standard_tushare_catalog_frame(frame, suffix: str, concept_types: tuple[str, ...]):
+    if frame is None or frame.empty:
+        return pd.DataFrame()
+    work = frame.copy()
+    for column in ("ts_code", "name", "idx_type"):
+        if column not in work.columns:
+            work[column] = ""
+    if concept_types != ():
+        work = work[work["idx_type"].fillna("").astype(str).isin(concept_types)]
+    work["board_code"] = work["ts_code"].fillna("").astype(str).str.upper().str.replace(f".{suffix}", "", regex=False)
+    work["board_name"] = work["name"].fillna("").astype(str)
+    work["status"] = "active"
+    work["start_date"] = ""
+    work["end_date"] = ""
+    work = work[(work["board_code"] != "") & (work["board_name"] != "")]
+    return work[["board_code", "board_name", "status", "start_date", "end_date"]].drop_duplicates(subset=["board_code"], keep="last")
+
+
+def _tushare_standard_members(api_name: str, board_code: str, trade_date: str):
+    pro = get_ts_pro(instance_only=True)
+    if pro is None:
+        return pd.DataFrame()
+    ts_code = _typed_tushare_code(board_code, api_name)
+    try:
+        frame = call_tushare_api(api_name, getattr(pro, api_name), ts_code=ts_code, trade_date=_to_tushare_date(trade_date))
+    except Exception:
+        return pd.DataFrame()
+    if frame is None or frame.empty:
+        return pd.DataFrame()
+    work = frame.copy()
+    if "ts_code" in work.columns:
+        work = work[work["ts_code"].astype(str).str.upper() == ts_code].copy()
+    if "trade_date" in work.columns:
+        work = work[work["trade_date"].map(_alias_date) == _alias_date(trade_date)].copy()
+    if work.empty:
+        return pd.DataFrame()
+    code_column = "con_code"
+    name_column = "con_name" if "con_name" in work.columns else "name"
+    for column in (code_column, name_column):
+        if column not in work.columns:
+            work[column] = ""
+    work["board_code"] = board_code
+    work["code"] = work.apply(lambda row: scoped_constituent_code(row, ("con_code",)), axis=1)
+    work["name"] = work[name_column].fillna("").astype(str)
+    work = work[work["code"] != ""]
+    return work[["board_code", "code", "name"]].drop_duplicates(subset=["code"], keep="last")
+
+
+def _tushare_kpl_members(api_name: str, board_code: str, trade_date: str):
+    frame = _tushare_kpl_raw_frame(api_name, trade_date)
+    frames = []
+    if not frame.empty:
+        work = frame[frame["ts_code"].fillna("").astype(str).str.upper() == board_code.upper()].copy()
+        for column in ("con_code", "con_name"):
+            if column not in work.columns:
+                work[column] = ""
+        work["board_code"] = board_code
+        work["code"] = work.apply(lambda row: scoped_constituent_code(row, ("con_code",)), axis=1)
+        work["name"] = work["con_name"].fillna("").astype(str)
+        frames.append(work[["board_code", "code", "name"]])
+    list_frame = _tushare_kpl_list_member_frame(board_code, trade_date)
+    if not list_frame.empty:
+        frames.append(list_frame)
+    if frames == []:
+        return pd.DataFrame()
+    result = pd.concat(frames, ignore_index=True)
+    result = result[result["code"] != ""]
+    return result[["board_code", "code", "name"]].drop_duplicates(subset=["code"], keep="last")
+
+
+def _tushare_kpl_raw_frame(api_name: str, trade_date: str):
+    pro = get_ts_pro(instance_only=True)
+    if pro is None:
+        return pd.DataFrame()
+    try:
+        frame = call_tushare_api(api_name, getattr(pro, api_name), trade_date=_to_tushare_date(trade_date))
+    except Exception:
+        return pd.DataFrame()
+    if frame is None:
+        return pd.DataFrame()
+    return frame
+
+
+def _tushare_kpl_list_frame(trade_date: str):
+    pro = get_ts_pro(instance_only=True)
+    if pro is None:
+        return pd.DataFrame()
+    try:
+        frame = call_tushare_api("kpl_list", getattr(pro, "kpl_list"), trade_date=_to_tushare_date(trade_date))
+    except Exception:
+        return pd.DataFrame()
+    if frame is None:
+        return pd.DataFrame()
+    return frame
+
+
+def _tushare_kpl_list_theme_frame(trade_date: str):
+    frame = _tushare_kpl_list_frame(trade_date)
+    if frame.empty or "theme" not in frame.columns:
+        return pd.DataFrame()
+    rows: list[dict[str, str]] = []
+    for value in frame["theme"].fillna("").astype(str):
+        for name in _split_kpl_themes(value):
+            rows.append({"board_code": name, "board_name": name, "status": "active", "start_date": "", "end_date": ""})
+    if rows == []:
+        return pd.DataFrame()
+    return pd.DataFrame(rows)
+
+
+def _tushare_kpl_list_member_frame(board_code: str, trade_date: str):
+    frame = _tushare_kpl_list_frame(trade_date)
+    if frame.empty or "theme" not in frame.columns:
+        return pd.DataFrame()
+    for column in ("ts_code", "name"):
+        if column not in frame.columns:
+            frame[column] = ""
+    rows: list[dict[str, str]] = []
+    for _, row in frame.iterrows():
+        themes = _split_kpl_themes(str(row["theme"]))
+        if board_code not in themes:
+            continue
+        rows.append({"board_code": board_code, "code": scoped_constituent_code(row, ("ts_code",)), "name": str(row["name"])})
+    if rows == []:
+        return pd.DataFrame()
+    return pd.DataFrame(rows)
+
+
+def _split_kpl_themes(value: str) -> list[str]:
+    names: list[str] = []
+    for item in re.split(r"[、,，/]+", value):
+        name = item.strip()
+        if name != "" and name not in names:
+            names.append(name)
+    return names
+
+
+def _typed_tushare_code(board_code: str, api_name: str) -> str:
+    text = board_code.upper()
+    if "." in text:
+        return text
+    if api_name.startswith("dc_"):
+        return f"{text}.DC"
+    if api_name.startswith("tdx_"):
+        return f"{text}.TDX"
+    return f"{text}.TI"
+
+
+def get_concept_catalog(category: str, market: str, status: str, limit: int, offset: int, *, alias_trade_date: str = ""):
+    if alias_trade_date:
+        return _alias_catalog(category, market, status, limit, offset, alias_trade_date)
     return get_board_catalog(category, market, status, limit, offset)
 
 def get_concept_profile(concept_id: str):
@@ -2728,7 +2935,9 @@ def get_concept_profile(concept_id: str):
 def get_concept_categories(parent_code: str, level: int | None):
     return get_board_categories(parent_code, level)
 
-def get_concept_members(concept_id: str, trade_date: str):
+def get_concept_members(concept_id: str, trade_date: str, *, alias_board_type: str = ""):
+    if alias_board_type:
+        return _alias_members(concept_id, trade_date, alias_board_type)
     return get_board_members(concept_id, trade_date)
 
 def get_concept_member_history(concept_id: str, start_date: str, end_date: str):

@@ -4,6 +4,7 @@
   "source_name": "csindex",
   "display_name": "China Securities Index",
   "description": "Official daily performance of the CSI All Share Index.",
+  "enabled_by_default": true,
   "capabilities": [
     {
       "capability_id": "indexes.quotes.daily",

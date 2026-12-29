@@ -4,9 +4,19 @@
   "source_name": "opentdx",
   "display_name": "OpenTDX",
   "description": "OpenTDX 数据源。",
+  "enabled_by_default": true,
   "capabilities": [
     {
+      "capability_id": "stocks.quotes.current.1m",
+      "default_priority": 2,
+      "support_level": "native",
+      "handler_name": "get_current_stock_bars",
+      "mergeable": false,
+      "notes": ""
+    },
+    {
       "capability_id": "indexes.quotes.daily",
+      "default_priority": 4,
       "support_level": "native",
       "handler_name": "get_index_quotes",
       "mergeable": true,
@@ -14,6 +24,7 @@
     },
     {
       "capability_id": "stocks.quotes.daily",
+      "default_priority": 5,
       "support_level": "native",
       "handler_name": "get_stock_quotes",
       "mergeable": true,
@@ -21,6 +32,7 @@
     },
     {
       "capability_id": "stocks.quotes.daily_snapshot",
+      "default_priority": 5,
       "support_level": "native",
       "handler_name": "get_stock_quotes",
       "mergeable": true,
@@ -28,6 +40,7 @@
     },
     {
       "capability_id": "stocks.quotes.intraday",
+      "default_priority": 1,
       "support_level": "native",
       "handler_name": "get_stock_quotes",
       "mergeable": true,

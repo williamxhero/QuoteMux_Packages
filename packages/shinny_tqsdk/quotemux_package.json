@@ -4,9 +4,11 @@
   "source_name": "shinny_tqsdk",
   "display_name": "信易天勤 TqSdk",
   "description": "通过 TqSdk 提供中国期货主力连续合约的只读实时行情。",
+  "enabled_by_default": true,
   "capabilities": [
     {
       "capability_id": "futures.contracts.catalog",
+      "default_priority": 1,
       "support_level": "native",
       "handler_name": "get_future_contract_catalog",
       "mergeable": false,
@@ -14,6 +16,7 @@
     },
     {
       "capability_id": "futures.contracts.main_mapping",
+      "default_priority": 1,
       "support_level": "native",
       "handler_name": "get_future_main_contract_mapping",
       "mergeable": false,
@@ -21,6 +24,7 @@
     },
     {
       "capability_id": "futures.quotes.contract.realtime",
+      "default_priority": 1,
       "support_level": "native",
       "handler_name": "get_future_contract_realtime_quotes",
       "mergeable": false,
@@ -28,6 +32,7 @@
     },
     {
       "capability_id": "futures.quotes.main_continuous.realtime",
+      "default_priority": 1,
       "support_level": "native",
       "handler_name": "get_future_main_continuous_realtime",
       "mergeable": false,

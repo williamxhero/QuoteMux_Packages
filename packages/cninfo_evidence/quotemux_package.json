@@ -4,9 +4,11 @@
   "source_name": "cninfo_evidence",
   "display_name": "CNInfo 正式财报证据",
   "description": "通过 8815 唯一版本化 evidence API 提供正式财报结构化证据；不读取或复制 PDF、正文。",
+  "enabled_by_default": true,
   "capabilities": [
     {
       "capability_id": "stocks.finance.report_disclosures",
+      "default_priority": 1,
       "support_level": "native",
       "handler_name": "query",
       "mergeable": false,

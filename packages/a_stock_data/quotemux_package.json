@@ -4,6 +4,7 @@
   "source_name": "a-stock-data",
   "display_name": "A-Stock Data TDX Daily",
   "description": "Official TongDaXin SSE/SZSE unadjusted daily bars with strict archive validation.",
+  "enabled_by_default": true,
   "capabilities": [
     {
       "capability_id": "stocks.quotes.daily",
@@ -14,6 +15,7 @@
     },
     {
       "capability_id": "stocks.quotes.daily_snapshot",
+      "default_priority": 6,
       "support_level": "native",
       "handler_name": "get_stock_daily_snapshot_full",
       "mergeable": true,
@@ -21,6 +23,7 @@
     },
     {
       "capability_id": "stocks.quotes.daily_no_trade",
+      "default_priority": 1,
       "support_level": "native",
       "handler_name": "get_stock_daily_no_trade_placeholders",
       "mergeable": false,
@@ -28,6 +31,7 @@
     },
     {
       "capability_id": "stocks.indicators.price_band_snapshot",
+      "default_priority": 1,
       "support_level": "native",
       "handler_name": "get_stock_price_band_snapshot",
       "mergeable": false,
