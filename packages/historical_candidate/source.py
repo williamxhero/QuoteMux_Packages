@@ -113,7 +113,7 @@ def _volume_ratio_candidate_file() -> Path:
     candidates = [path for path in candidates if not path.is_symlink() and path.is_file()]
     if not candidates:
         path = root / "rows.json"
-        if path.is_file():
+        if not path.is_symlink() and path.is_file():
             return path
         raise HistoricalCandidateUnavailable(f"volume-ratio candidate archive is unavailable: {root}")
     return candidates[-1]
@@ -605,8 +605,10 @@ def _transaction_direction_summary_file() -> Path:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable("TDX direction summary root must be absolute")
+    if root.is_symlink():
+        raise HistoricalCandidateUnavailable("TDX direction summary root must not be a symlink")
     path = root if root.is_file() else root / "rows.json"
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise HistoricalCandidateUnavailable(f"TDX direction summary rows file is unavailable: {path}")
     return path
 
