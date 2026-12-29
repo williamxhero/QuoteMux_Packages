@@ -248,12 +248,12 @@ def get_stock_quotes_with_receipt(
     exact_date = (
         _exact_date(trade_date, start_date, end_date) if freq == DAILY_FREQ and codes else ""
     )
-    host, port = _endpoint()
+    host, port = _endpoint() if codes and freq == DAILY_FREQ else ("", "")
     return {
         "rows": rows,
         "receipt": {
             "provider": "free_stockdb",
-            "source": f"http://{host}:{port}/",
+            "source": f"http://{host}:{port}/" if host else "",
             "query": {
                 "cmd": "get",
                 "t_prefix": "日k",
