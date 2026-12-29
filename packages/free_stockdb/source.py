@@ -154,7 +154,13 @@ def _quote(code: str, trade_date: str, row: dict[str, Any], adjust: str) -> Stoc
         raise FreeStockdbError("free-stockdb row is missing required OHLCVA fields")
     if values["volume"] < 0 or values["amount"] < 0:
         raise FreeStockdbError("free-stockdb row volume and amount must be non-negative")
-    if not (values["low"] <= min(values["open"], values["close"]) <= max(values["open"], values["close"]) <= values["high"]):
+    zero_trade = values["volume"] == 0 and values["amount"] == 0
+    if zero_trade:
+        if values["open"] != 0 or values["high"] != 0 or values["low"] != 0:
+            raise FreeStockdbError("free-stockdb zero-trade row has non-zero OHLC")
+        if values["close"] not in {0, values["pre_close"]}:
+            raise FreeStockdbError("free-stockdb zero-trade row has invalid close")
+    elif not (values["low"] <= min(values["open"], values["close"]) <= max(values["open"], values["close"]) <= values["high"]):
         raise FreeStockdbError("free-stockdb row has invalid OHLC bounds")
     pre_close, volume, amount = values["pre_close"], values["volume"], values["amount"]
     change = _number(row, "change")
