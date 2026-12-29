@@ -199,17 +199,9 @@ def _is_index_row(row: dict[str, Any]) -> bool:
 
 
 @lru_cache(maxsize=8)
-def _parsed_day(ymd: str, content_length: int, content_crc: int) -> dict[str, dict[str, Any]]:
-    """Parse one immutable daily archive once per process."""
-    _url, content = _cached_package(ymd)
-    if len(content) != content_length or zlib.crc32(content) != content_crc:
-        raise RuntimeError(f"TDX package changed while cached: {ymd}")
+def _parsed_day(ymd: str, content: bytes) -> dict[str, dict[str, Any]]:
+    """Key parsed rows by the exact immutable archive used for provenance."""
     return {row["code"]: row for row in _parse_package(content, ymd)}
-
-
-def _day_rows(ymd: str) -> dict[str, dict[str, Any]]:
-    _url, content = _cached_package(ymd)
-    return _parsed_day(ymd, len(content), zlib.crc32(content))
 
 
 def get_stock_daily_snapshot_full(trade_date: str | date | datetime) -> list[StockQuoteItem]:
@@ -217,9 +209,8 @@ def get_stock_daily_snapshot_full(trade_date: str | date | datetime) -> list[Sto
     day = _normalize_date(trade_date)
     ymd = day.replace("-", "")
     url, content = _cached_package(ymd)
-    index = _parsed_day(ymd, len(content), zlib.crc32(content))
     try:
-        rows = list(index.values())
+        rows = list(_parsed_day(ymd, content).values())
     except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
         raise RuntimeError(f"invalid TDX ZIP {url}: {type(exc).__name__}") from exc
     return _to_items(rows, "none")
@@ -251,7 +242,13 @@ def get_stock_quotes(
     start_time: str, end_time: str, count: int | None, adjust: str,
 ) -> list[StockQuoteItem]:
     """Fetch exact-date SSE/SZSE TDX daily bars for the requested codes."""
-    del start_time, end_time
+    return _read_quotes(codes, freq, trade_date, start_date, end_date, count, adjust)
+
+
+def _read_quotes(
+    codes: list[str], freq: str, trade_date: str, start_date: str, end_date: str,
+    count: int | None, adjust: str, archives: list[dict[str, str]] | None = None,
+) -> list[StockQuoteItem]:
     if freq != "1d":
         return []
     if adjust not in {"", "none"}:
@@ -281,20 +278,54 @@ def get_stock_quotes(
     for day in dates:
         ymd = day.replace("-", "")
         try:
-            url, _content = _cached_package(ymd)
+            url, content = _cached_package(ymd)
         except ValueError as exc:
             if not requested_date and "non-trading day or not published" in str(exc):
                 continue
             raise
         try:
-            rows = _day_rows(ymd)
+            rows = _parsed_day(ymd, content)
         except (zipfile.BadZipFile, EOFError, zlib.error) as exc:
             raise RuntimeError(f"invalid TDX ZIP {url}: {type(exc).__name__}") from exc
+        if archives is not None:
+            archives.append({
+                "trade_date": day, "source_url": url,
+                "archive_sha256": hashlib.sha256(content).hexdigest(),
+            })
         items.extend(_to_items([rows[code] for code in wanted if code in rows], adjust or "none"))
     if count is not None:
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             raise ValueError("count must be a non-negative integer")
         return items[:count]
     return items
+
+
+def get_stock_quotes_with_receipt(
+    codes: list[str],
+    freq: str,
+    trade_date: str,
+    start_date: str,
+    end_date: str,
+    start_time: str,
+    end_time: str,
+    count: int | None,
+    adjust: str,
+) -> dict[str, Any]:
+    """Read TDX daily rows with archive URL and SHA-256 provenance."""
+    archives: list[dict[str, str]] = []
+    rows = _read_quotes(codes, freq, trade_date, start_date, end_date, count, adjust, archives)
+    return {
+        "rows": rows,
+        "receipt": {
+            "provider": "a_stock_data",
+            "source": "tdx.daily.zip",
+            "requested_codes": [normalize_stock_code(code) for code in codes],
+            "row_count": len(rows),
+            "archives": archives,
+            "manifest_status": "not_applicable",
+            "formal_admission": False,
+            "production_write": False,
+        },
+    }
 
 
