@@ -81,9 +81,14 @@ def _dividend_candidate_file() -> Path:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable("QUOTEMUX_HISTORICAL_DIVIDEND_CANDIDATE_ROOT must be absolute")
+    if root.is_symlink():
+        raise HistoricalCandidateUnavailable("historical dividend candidate root must not be a symlink")
     if root.is_file():
+        if root.is_symlink():
+            raise HistoricalCandidateUnavailable("historical dividend candidate file must not be a symlink")
         return root
     candidates = sorted(root.glob("observations-*.json"))
+    candidates = [path for path in candidates if not path.is_symlink() and path.is_file()]
     if not candidates:
         raise HistoricalCandidateUnavailable(f"dividend candidate aggregate is unavailable: {root}")
     return candidates[-1]
@@ -98,9 +103,14 @@ def _volume_ratio_candidate_file() -> Path:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable("QUOTEMUX_HISTORICAL_VOLUME_RATIO_CANDIDATE_ROOT must be absolute")
+    if root.is_symlink():
+        raise HistoricalCandidateUnavailable("historical volume-ratio candidate root must not be a symlink")
     if root.is_file():
+        if root.is_symlink():
+            raise HistoricalCandidateUnavailable("historical volume-ratio candidate file must not be a symlink")
         return root
     candidates = sorted(root.glob("observations-*.json"))
+    candidates = [path for path in candidates if not path.is_symlink() and path.is_file()]
     if not candidates:
         path = root / "rows.json"
         if path.is_file():
