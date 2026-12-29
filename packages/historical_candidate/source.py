@@ -242,15 +242,21 @@ def _pytdx_candidate_file(env_name: str, default_name: str) -> Path:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable(f"{env_name} must be absolute")
+    if root.is_symlink():
+        raise HistoricalCandidateUnavailable(f"{env_name} root must not be a symlink")
     path = root if root.is_file() else root / default_name
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise HistoricalCandidateUnavailable(f"PyTDX candidate rows file is unavailable: {path}")
     return path
 
 
 def _load_pytdx_rows(path: Path, manifest_name: str, digest_field: str = "rows_sha256") -> list[dict[str, Any]]:
+    if path.is_symlink() or not path.is_file():
+        raise HistoricalCandidateUnavailable("PyTDX candidate rows file is not regular")
     data = path.read_bytes()
     manifest_path = path.with_name(manifest_name)
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise HistoricalCandidateUnavailable("PyTDX candidate manifest is not regular")
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         payload = json.loads(data.decode("utf-8"))
