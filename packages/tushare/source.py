@@ -17,7 +17,7 @@ from quotemux.source_packages.instance_context import current_config_value, curr
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES, intraday_quote_cache_needs_refresh
 from platform_models import AdjFactorItem, BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, BSECodeMappingItem, ExpressItem, ForecastItem, IndexCatalogItem, IndexMemberItem, IndexQuoteItem, MarketCapitalFlowItem, NameHistoryItem, ShareholderChangeItem, StockBasicInfo, StockFinancialStatementItem, StockMarginItem, StockMoneyFlowItem, StockQuoteItem, TechnicalFactorItem, TradingCalendarItem, TradingSessionItem
 from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts
-from .._stock_rows import STOCK_CODE_FIELDS, requested_stock_codes, scoped_stock_row_code
+from .._stock_rows import STOCK_CODE_FIELDS, requested_stock_codes, scoped_constituent_code, scoped_stock_row_code
 from .._stock_scope import member_index_code
 from .helpers import constituent_code
 from .rate_limit import call_tushare_api
@@ -552,7 +552,7 @@ def _board_category_from_code(board_code: str) -> str:
 
 
 def _fetch_board_catalog_frame(index_type: str) -> pd.DataFrame:
-    pro = get_ts_pro()
+    pro = get_ts_pro(instance_only=True)
     if pro is None:
         return pd.DataFrame()
     try:
@@ -2662,7 +2662,271 @@ def get_stock_financial_statements(
             )
     return items
 
-def get_concept_catalog(category: str, market: str, status: str, limit: int, offset: int):
+
+def _alias_date(value):
+    text = str(value).strip().replace("-", "")
+    return text if re.fullmatch(r"[0-9]{8}", text) else ""
+
+
+def _alias_catalog(category, market, status, limit, offset, trade_date):
+    sources = {
+        "ths": ("ths_index", _tushare_ths_catalog),
+        "dc": ("dc_index", _tushare_dc_catalog),
+        "tdx": ("tdx_index", _tushare_tdx_catalog),
+        "kpl": ("kpl_concept_cons", _tushare_kpl_catalog),
+    }
+    if category not in {"", "concept"} or market not in sources or not _alias_date(trade_date):
+        return []
+    api, builder = sources[market]
+    frame = builder(api, trade_date)
+    if frame.empty:
+        return []
+    frame = _catalog_frame_with_dates(frame, trade_date)
+    if status:
+        frame = frame[frame["status"] == status]
+    return [
+        BoardCatalogItem(board_code=str(row.board_code), board_name=str(row.board_name), category="concept",
+                         market=market, status=str(row.status), start_date=row.start_date, end_date=row.end_date)
+        for row in frame.sort_values("board_code").iloc[offset:offset + limit].itertuples()
+    ]
+
+
+def _alias_members(board_code, trade_date, board_type):
+    if not _alias_date(trade_date):
+        return []
+    if board_type == "kpl":
+        frame = _tushare_kpl_members("kpl_concept_cons", board_code, trade_date)
+    elif board_type in {"ths", "dc", "tdx"}:
+        frame = _tushare_standard_members(f"{board_type}_member", board_code, trade_date)
+    else:
+        return []
+    if frame.empty:
+        return []
+    return [BoardMemberItem(board_code=board_code, code=row.code, name=row.name)
+            for row in frame.sort_values("code").itertuples() if row.code]
+
+
+def _tushare_ths_catalog(api_name: str, trade_date: str):
+    del trade_date
+    frames = [_load_board_catalog_frame(index_type) for index_type in ("N", "I")]
+    frames = [frame for frame in frames if not frame.empty]
+    if frames == []:
+        return pd.DataFrame()
+    work = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["board_code"], keep="last")
+    work = work[work["category"] == "concept"].copy()
+    work = work.rename(columns={"name": "board_name"})
+    for column in ("start_date", "list_date", "end_date"):
+        if column not in work.columns:
+            work[column] = ""
+    work["start_date"] = work["start_date"].fillna("").astype(str)
+    work.loc[work["start_date"] == "", "start_date"] = work["list_date"].fillna("").astype(str)
+    work["end_date"] = work["end_date"].fillna("").astype(str)
+    return work[["board_code", "board_name", "status", "start_date", "end_date"]]
+
+
+def _tushare_dc_catalog(api_name: str, trade_date: str):
+    pro = get_ts_pro(instance_only=True)
+    if pro is None:
+        return pd.DataFrame()
+    try:
+        frame = call_tushare_api(api_name, getattr(pro, api_name), trade_date=_to_tushare_date(trade_date))
+    except Exception:
+        return pd.DataFrame()
+    return _standard_tushare_catalog_frame(frame, "DC", ("概念板块", "题材股"))
+
+
+def _tushare_tdx_catalog(api_name: str, trade_date: str):
+    pro = get_ts_pro(instance_only=True)
+    if pro is None:
+        return pd.DataFrame()
+    try:
+        frame = call_tushare_api(api_name, getattr(pro, api_name), trade_date=_to_tushare_date(trade_date))
+    except Exception:
+        return pd.DataFrame()
+    return _standard_tushare_catalog_frame(frame, "TDX", ("概念板块",))
+
+
+def _tushare_kpl_catalog(api_name: str, trade_date: str):
+    frame = _tushare_kpl_raw_frame(api_name, trade_date)
+    list_frame = _tushare_kpl_list_theme_frame(trade_date)
+    frames = []
+    if not frame.empty:
+        work = frame[["ts_code", "name"]].drop_duplicates(subset=["ts_code"], keep="last").copy()
+        work["board_code"] = work["ts_code"].fillna("").astype(str).str.upper()
+        work["board_name"] = work["name"].fillna("").astype(str)
+        work["status"] = "active"
+        work["start_date"] = ""
+        work["end_date"] = ""
+        frames.append(work[["board_code", "board_name", "status", "start_date", "end_date"]])
+    if not list_frame.empty:
+        frames.append(list_frame[["board_code", "board_name", "status", "start_date", "end_date"]].drop_duplicates(subset=["board_code"], keep="last"))
+    if frames == []:
+        return pd.DataFrame()
+    work = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["board_code"], keep="last")
+    work = work[(work["board_code"] != "") & (work["board_name"] != "")]
+    return work[["board_code", "board_name", "status", "start_date", "end_date"]]
+
+
+def _catalog_frame_with_dates(frame, trade_date: str):
+    work = frame.copy()
+    for column in ("start_date", "end_date"):
+        if column not in work.columns:
+            work[column] = ""
+    work["start_date"] = work["start_date"].fillna("").astype(str).map(_alias_date)
+    work["end_date"] = work["end_date"].fillna("").astype(str).map(_alias_date)
+    return work
+
+
+def _standard_tushare_catalog_frame(frame, suffix: str, concept_types: tuple[str, ...]):
+    if frame is None or frame.empty:
+        return pd.DataFrame()
+    work = frame.copy()
+    for column in ("ts_code", "name", "idx_type"):
+        if column not in work.columns:
+            work[column] = ""
+    if concept_types != ():
+        work = work[work["idx_type"].fillna("").astype(str).isin(concept_types)]
+    work["board_code"] = work["ts_code"].fillna("").astype(str).str.upper().str.replace(f".{suffix}", "", regex=False)
+    work["board_name"] = work["name"].fillna("").astype(str)
+    work["status"] = "active"
+    work["start_date"] = ""
+    work["end_date"] = ""
+    work = work[(work["board_code"] != "") & (work["board_name"] != "")]
+    return work[["board_code", "board_name", "status", "start_date", "end_date"]].drop_duplicates(subset=["board_code"], keep="last")
+
+
+def _tushare_standard_members(api_name: str, board_code: str, trade_date: str):
+    pro = get_ts_pro(instance_only=True)
+    if pro is None:
+        return pd.DataFrame()
+    ts_code = _typed_tushare_code(board_code, api_name)
+    try:
+        frame = call_tushare_api(api_name, getattr(pro, api_name), ts_code=ts_code, trade_date=_to_tushare_date(trade_date))
+    except Exception:
+        return pd.DataFrame()
+    if frame is None or frame.empty:
+        return pd.DataFrame()
+    work = frame.copy()
+    if "ts_code" in work.columns:
+        work = work[work["ts_code"].astype(str).str.upper() == ts_code].copy()
+    if "trade_date" in work.columns:
+        work = work[work["trade_date"].map(_alias_date) == _alias_date(trade_date)].copy()
+    if work.empty:
+        return pd.DataFrame()
+    code_column = "con_code"
+    name_column = "con_name" if "con_name" in work.columns else "name"
+    for column in (code_column, name_column):
+        if column not in work.columns:
+            work[column] = ""
+    work["board_code"] = board_code
+    work["code"] = work.apply(lambda row: scoped_constituent_code(row, ("con_code",)), axis=1)
+    work["name"] = work[name_column].fillna("").astype(str)
+    work = work[work["code"] != ""]
+    return work[["board_code", "code", "name"]].drop_duplicates(subset=["code"], keep="last")
+
+
+def _tushare_kpl_members(api_name: str, board_code: str, trade_date: str):
+    frame = _tushare_kpl_raw_frame(api_name, trade_date)
+    frames = []
+    if not frame.empty:
+        work = frame[frame["ts_code"].fillna("").astype(str).str.upper() == board_code.upper()].copy()
+        for column in ("con_code", "con_name"):
+            if column not in work.columns:
+                work[column] = ""
+        work["board_code"] = board_code
+        work["code"] = work.apply(lambda row: scoped_constituent_code(row, ("con_code",)), axis=1)
+        work["name"] = work["con_name"].fillna("").astype(str)
+        frames.append(work[["board_code", "code", "name"]])
+    list_frame = _tushare_kpl_list_member_frame(board_code, trade_date)
+    if not list_frame.empty:
+        frames.append(list_frame)
+    if frames == []:
+        return pd.DataFrame()
+    result = pd.concat(frames, ignore_index=True)
+    result = result[result["code"] != ""]
+    return result[["board_code", "code", "name"]].drop_duplicates(subset=["code"], keep="last")
+
+
+def _tushare_kpl_raw_frame(api_name: str, trade_date: str):
+    pro = get_ts_pro(instance_only=True)
+    if pro is None:
+        return pd.DataFrame()
+    try:
+        frame = call_tushare_api(api_name, getattr(pro, api_name), trade_date=_to_tushare_date(trade_date))
+    except Exception:
+        return pd.DataFrame()
+    if frame is None:
+        return pd.DataFrame()
+    return frame
+
+
+def _tushare_kpl_list_frame(trade_date: str):
+    pro = get_ts_pro(instance_only=True)
+    if pro is None:
+        return pd.DataFrame()
+    try:
+        frame = call_tushare_api("kpl_list", getattr(pro, "kpl_list"), trade_date=_to_tushare_date(trade_date))
+    except Exception:
+        return pd.DataFrame()
+    if frame is None:
+        return pd.DataFrame()
+    return frame
+
+
+def _tushare_kpl_list_theme_frame(trade_date: str):
+    frame = _tushare_kpl_list_frame(trade_date)
+    if frame.empty or "theme" not in frame.columns:
+        return pd.DataFrame()
+    rows: list[dict[str, str]] = []
+    for value in frame["theme"].fillna("").astype(str):
+        for name in _split_kpl_themes(value):
+            rows.append({"board_code": name, "board_name": name, "status": "active", "start_date": "", "end_date": ""})
+    if rows == []:
+        return pd.DataFrame()
+    return pd.DataFrame(rows)
+
+
+def _tushare_kpl_list_member_frame(board_code: str, trade_date: str):
+    frame = _tushare_kpl_list_frame(trade_date)
+    if frame.empty or "theme" not in frame.columns:
+        return pd.DataFrame()
+    for column in ("ts_code", "name"):
+        if column not in frame.columns:
+            frame[column] = ""
+    rows: list[dict[str, str]] = []
+    for _, row in frame.iterrows():
+        themes = _split_kpl_themes(str(row["theme"]))
+        if board_code not in themes:
+            continue
+        rows.append({"board_code": board_code, "code": scoped_constituent_code(row, ("ts_code",)), "name": str(row["name"])})
+    if rows == []:
+        return pd.DataFrame()
+    return pd.DataFrame(rows)
+
+
+def _split_kpl_themes(value: str) -> list[str]:
+    names: list[str] = []
+    for item in re.split(r"[、,，/]+", value):
+        name = item.strip()
+        if name != "" and name not in names:
+            names.append(name)
+    return names
+
+
+def _typed_tushare_code(board_code: str, api_name: str) -> str:
+    text = board_code.upper()
+    if "." in text:
+        return text
+    if api_name.startswith("dc_"):
+        return f"{text}.DC"
+    if api_name.startswith("tdx_"):
+        return f"{text}.TDX"
+    return f"{text}.TI"
+
+
+def get_concept_catalog(category: str, market: str, status: str, limit: int, offset: int, *, alias_trade_date: str = ""):
+    if alias_trade_date:
+        return _alias_catalog(category, market, status, limit, offset, alias_trade_date)
     return get_board_catalog(category, market, status, limit, offset)
 
 def get_concept_profile(concept_id: str):
@@ -2671,7 +2935,9 @@ def get_concept_profile(concept_id: str):
 def get_concept_categories(parent_code: str, level: int | None):
     return get_board_categories(parent_code, level)
 
-def get_concept_members(concept_id: str, trade_date: str):
+def get_concept_members(concept_id: str, trade_date: str, *, alias_board_type: str = ""):
+    if alias_board_type:
+        return _alias_members(concept_id, trade_date, alias_board_type)
     return get_board_members(concept_id, trade_date)
 
 def get_concept_member_history(concept_id: str, start_date: str, end_date: str):

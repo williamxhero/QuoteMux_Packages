@@ -5,6 +5,7 @@
   "display_name": "AKShare",
   "description": "AKShare 数据源。",
   "enabled_by_default": true,
+  "concept_alias_types": ["em", "ths"],
   "capabilities": [
     {
       "capability_id": "concepts.catalog",

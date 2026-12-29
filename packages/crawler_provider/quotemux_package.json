@@ -5,6 +5,7 @@
   "display_name": "Crawler Provider",
   "description": "读取 crawler_provider 运行库的涨跌停和题材数据 provider。",
   "enabled_by_default": true,
+  "concept_alias_types": ["ths", "em"],
   "capabilities": [
     {
       "capability_id": "stocks.signals.limit_order_amount",

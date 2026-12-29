@@ -2897,7 +2897,47 @@ def get_limit_order_amount(trade_date: str) -> list[LimitOrderAmountItem]:
     items.extend(_limit_order_amount_items_from_frame(down_frame, actual_trade_date, "down", "封单资金"))
     return sorted(items, key=lambda item: (item.limit_side, item.code))
 
-def get_concept_catalog(category: str, market: str, status: str, limit: int, offset: int):
+
+def _alias_catalog(category, market, status, limit, offset, trade_date):
+    # AKShare exposes a current catalog, without historical membership dates.
+    if category not in {"", "concept"} or status not in {"", "active"} or market not in {"em", "ths"}:
+        return []
+    path = build_cache_path("akshare", ["boards", "catalog", f"type={market}"], {"category": "concept"})
+    frame = read_cache_frame(path)
+    if frame.empty:
+        api = f"stock_board_concept_name_{market}"
+        frame = _normalize_board_catalog_frame(_call_ak(api, getattr(ak, api)), "concept")
+        if not frame.empty:
+            write_cache_frame(path, frame)
+    if frame.empty:
+        return []
+    if status:
+        frame = frame[frame["status"] == status]
+    return [
+        BoardCatalogItem(board_code=str(row.board_code), board_name=str(row.board_name),
+                         category="concept", market=market, status=str(row.status))
+        for row in frame.sort_values("board_code").iloc[offset:offset + limit].itertuples()
+    ]
+
+
+def _alias_members(board_code, trade_date, board_type):
+    if board_type == "ths":
+        frame = _fetch_ths_board_members_frame(board_code, "concept")
+    elif board_type == "em":
+        frame = _call_ak("stock_board_concept_cons_em", ak.stock_board_concept_cons_em, symbol=board_code)
+    else:
+        return []
+    if frame is None or frame.empty:
+        return []
+    return [
+        BoardMemberItem(board_code=board_code, code=code, name=_row_text_by_columns(row, ("名称", "name")))
+        for _, row in frame.iterrows() if (code := scoped_constituent_code(row, STOCK_CODE_FIELDS))
+    ]
+
+
+def get_concept_catalog(category: str, market: str, status: str, limit: int, offset: int, *, alias_trade_date: str = ""):
+    if alias_trade_date:
+        return _alias_catalog(category, market, status, limit, offset, alias_trade_date)
     return get_board_catalog(category, market, status, limit, offset)
 
 def get_concept_profile(concept_id: str):
@@ -2906,7 +2946,9 @@ def get_concept_profile(concept_id: str):
 def get_concept_categories(parent_code: str, level: int | None):
     return get_board_categories(parent_code, level)
 
-def get_concept_members(concept_id: str, trade_date: str):
+def get_concept_members(concept_id: str, trade_date: str, *, alias_board_type: str = ""):
+    if alias_board_type:
+        return _alias_members(concept_id, trade_date, alias_board_type)
     return get_board_members(concept_id, trade_date)
 
 def get_concept_quotes(concept_ids: list[str], freq: str, trade_date: str, start_date: str, end_date: str, start_time: str, end_time: str, count: int | None):

@@ -5,6 +5,7 @@
   "display_name": "Tushare",
   "description": "Tushare 数据源。",
   "enabled_by_default": false,
+  "concept_alias_types": ["ths", "dc", "tdx", "kpl"],
   "capabilities": [
     {
       "capability_id": "boards.catalog",

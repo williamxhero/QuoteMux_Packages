@@ -295,14 +295,21 @@ def get_limit_order_amount(*args: object) -> list[LimitOrderAmountItem]:
     return sorted(items, key=lambda item: (item.trade_date, item.limit_side, item.code))
 
 
-def get_concept_catalog(category: str, market: str, status: str, limit: int, offset: int) -> list[BoardCatalogItem]:
+def get_concept_catalog(category: str, market: str, status: str, limit: int, offset: int, *, alias_trade_date: str = "") -> list[BoardCatalogItem]:
+    if alias_trade_date and (market not in CONCEPT_PROVIDER_BY_BOARD_TYPE or not _date_text(alias_trade_date)):
+        return []
     if category not in {"", "concept"} or status not in {"", "active"}:
         return []
     requested_market = market.strip().lower()
     providers = tuple(CONCEPT_PROVIDER_BY_BOARD_TYPE.values()) if requested_market in {"", "a_share"} else (_concept_provider(requested_market),)
     items: list[BoardCatalogItem] = []
     for provider in providers:
-        path = _latest_concept_catalog_path(provider)
+        if alias_trade_date:
+            cutoff = _date_text(alias_trade_date)
+            files = _warehouse_root().glob(f"concept_catalog/provider={provider}/month=*/concept_catalog_*.parquet")
+            path = max((file for file in files if "" < _date_text(file.stem.rsplit("_", 1)[-1]) <= cutoff), default=None)
+        else:
+            path = _latest_concept_catalog_path(provider)
         if path is None:
             continue
         try:
@@ -328,6 +335,8 @@ def get_concept_catalog(category: str, market: str, status: str, limit: int, off
             rows = [(row[0], row[1], row[2], row[2] if str(row[0]).strip() == "ths" else "", row[3], row[4]) for row in old_rows]
         for row in rows:
             provider_text = str(row[0]).strip()
+            if alias_trade_date and (provider_text != provider or not ("" < _date_text(row[1]) <= cutoff)):
+                continue
             board_type = _board_type(provider_text)
             items.append(
                 BoardCatalogItem(
@@ -392,7 +401,11 @@ def get_concept_quotes(concept_ids: list[str], freq: str, trade_date: str, start
     return sorted_items
 
 
-def get_concept_members(concept_id: str, trade_date: str) -> list[BoardMemberItem]:
+def get_concept_members(concept_id: str, trade_date: str, *, alias_board_type: str = "") -> list[BoardMemberItem]:
+    if alias_board_type:
+        if alias_board_type not in CONCEPT_PROVIDER_BY_BOARD_TYPE or ":" in concept_id:
+            return []
+        concept_id = f"{alias_board_type}:{concept_id}"
     board_type, concept_code = _concept_selector(concept_id)
     actual_trade_date = _date_text(trade_date)
     if concept_code == "" or (trade_date and not actual_trade_date):
