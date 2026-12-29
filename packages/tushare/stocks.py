@@ -676,7 +676,17 @@ def get_research_reports(code: str, report_date: str, start_date: str, end_date:
     ]
 
 
-def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, limit: int) -> list[RankingResearchReportItem]:
+# Registered handlers run only after the SDK has decided a fresh sample
+# is needed. Never renew SQL coverage from a previously cached provider file.
+def fetch_rank_research_reports(trade_date: str, start_date: str, end_date: str, limit: int) -> list[RankingResearchReportItem]:
+    return get_rank_research_reports(trade_date, start_date, end_date, limit, refresh=True)
+
+
+def fetch_rank_broker_monthly_picks(trade_month: str, limit: int) -> list[RankingBrokerPickItem]:
+    return get_rank_broker_monthly_picks(trade_month, limit, refresh=True)
+
+
+def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, limit: int, *, refresh: bool = False) -> list[RankingResearchReportItem]:
     if limit <= 0:
         return []
     actual_start, actual_end = normalize_date_range(trade_date, start_date, end_date, 365)
@@ -702,7 +712,7 @@ def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, l
         ["rankings", "research", "reports"],
         {"start_date": actual_start, "end_date": actual_end, **_ranking_cache_scope()},
         lambda: _fetch_ranking_report_frame(actual_start, actual_end),
-        cache_filter=scoped_reports,
+        cache_filter=scoped_reports, refresh=refresh,
     )
     if reports.empty:
         return []
@@ -743,7 +753,7 @@ def _fetch_ranking_report_frame(start_value: str, end_value: str) -> pd.DataFram
     raise RuntimeError("Tushare report_rc pagination did not reach the last page")
 
 
-def get_rank_broker_monthly_picks(trade_month: str, limit: int) -> list[RankingBrokerPickItem]:
+def get_rank_broker_monthly_picks(trade_month: str, limit: int, *, refresh: bool = False) -> list[RankingBrokerPickItem]:
     if limit <= 0:
         return []
     month = trade_month.strip() or datetime.now().strftime("%Y%m")
@@ -770,7 +780,7 @@ def get_rank_broker_monthly_picks(trade_month: str, limit: int) -> list[RankingB
         ["rankings", "research", "broker-monthly-picks"],
         {"trade_month": actual_month, **_ranking_cache_scope()},
         lambda: query_frame("broker_recommend", require_result=True, month=actual_month),
-        cache_filter=scoped_month,
+        cache_filter=scoped_month, refresh=refresh,
     )
     if cache_df.empty:
         return []
