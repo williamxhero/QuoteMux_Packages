@@ -227,6 +227,8 @@ def _check_manifest(path: str | Path | None, expected_sha256: str) -> ManifestRe
         return None
     manifest_path = Path(path)
     path_text = str(manifest_path)
+    if manifest_path.is_symlink():
+        return ManifestReport("invalid", path_text, "", "manifest file must not be a symlink")
     if not manifest_path.is_file():
         return ManifestReport("missing", path_text, "", "manifest file does not exist")
     try:
