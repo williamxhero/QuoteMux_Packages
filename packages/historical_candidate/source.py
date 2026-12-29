@@ -119,9 +119,11 @@ def _suspension_status_candidate_files() -> tuple[Path, Path]:
     root = Path(raw).expanduser()
     if not root.is_absolute():
         raise HistoricalCandidateUnavailable("suspension-status candidate root must be absolute")
+    if root.is_symlink():
+        raise HistoricalCandidateUnavailable("suspension-status candidate root must not be a symlink")
     panel = root if root.is_file() else root / "rows.csv"
     sidecar = panel.with_suffix(".json")
-    if not panel.is_file() or not sidecar.is_file():
+    if panel.is_symlink() or sidecar.is_symlink() or not panel.is_file() or not sidecar.is_file():
         raise HistoricalCandidateUnavailable("suspension-status candidate panel or sidecar is unavailable")
     return panel, sidecar
 
