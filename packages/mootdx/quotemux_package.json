@@ -7,6 +7,22 @@
   "enabled_by_default": true,
   "capabilities": [
     {
+      "capability_id": "stocks.quotes.current.1m",
+      "default_priority": 1,
+      "support_level": "native",
+      "handler_name": "get_current_stock_bars",
+      "mergeable": false,
+      "notes": ""
+    },
+    {
+      "capability_id": "stocks.quotes.current.30m",
+      "default_priority": 1,
+      "support_level": "native",
+      "handler_name": "get_current_stock_bars",
+      "mergeable": false,
+      "notes": ""
+    },
+    {
       "capability_id": "indexes.members",
       "default_priority": 3,
       "support_level": "native",

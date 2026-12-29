@@ -7,6 +7,14 @@
   "enabled_by_default": true,
   "capabilities": [
     {
+      "capability_id": "stocks.quotes.current.price",
+      "default_priority": 1,
+      "support_level": "native",
+      "handler_name": "get_current_stock_price_snapshots",
+      "mergeable": false,
+      "notes": ""
+    },
+    {
       "capability_id": "indexes.members",
       "default_priority": 2,
       "support_level": "native",

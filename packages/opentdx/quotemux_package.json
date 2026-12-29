@@ -7,6 +7,14 @@
   "enabled_by_default": true,
   "capabilities": [
     {
+      "capability_id": "stocks.quotes.current.1m",
+      "default_priority": 2,
+      "support_level": "native",
+      "handler_name": "get_current_stock_bars",
+      "mergeable": false,
+      "notes": ""
+    },
+    {
       "capability_id": "indexes.quotes.daily",
       "default_priority": 4,
       "support_level": "native",
