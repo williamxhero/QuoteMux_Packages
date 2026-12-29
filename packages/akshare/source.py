@@ -2636,7 +2636,8 @@ def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, l
     if limit <= 0:
         return []
     actual_start, actual_end = _date_range_from_request(trade_date, start_date, end_date, 365)
-    page_size = min(limit, 100)
+    # Cache prefixes must agree with cold reads even when upstream pages are newest first.
+    page_size = 100
     params = {
         "industryCode": "*",
         "pageSize": str(page_size),
@@ -2661,7 +2662,7 @@ def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, l
     total_pages: int | None = None
     total_hits: int | None = None
     rows_read = 0
-    while (total_pages is None or page <= total_pages) and len(items) < limit:
+    while total_pages is None or page <= total_pages:
         params["pageNo"] = str(page)
         params["p"] = str(page)
         params["pageNum"] = str(page)
@@ -2717,10 +2718,8 @@ def get_rank_research_reports(trade_date: str, start_date: str, end_date: str, l
             )
             if items.setdefault(key, item) != item:
                 raise RuntimeError(f"Eastmoney research report page {page} has conflicting duplicate reports")
-            if len(items) == limit:
-                break
         page += 1
-    return [items[key] for key in sorted(items)]
+    return [items[key] for key in sorted(items)[:limit]]
 
 
 def get_surveys(code: str, survey_date: str, start_date: str, end_date: str) -> list[SurveyItem]:
