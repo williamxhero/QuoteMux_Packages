@@ -216,3 +216,41 @@ def get_stock_quotes(
         if row is not None:
             items.append(_quote(code, exact_date, row, adjust))
     return items[:count] if count is not None else items
+
+
+def get_stock_quotes_with_receipt(
+    codes: list[str],
+    freq: str,
+    trade_date: str,
+    start_date: str,
+    end_date: str,
+    start_time: str,
+    end_time: str,
+    count: int | None,
+    adjust: str,
+) -> dict[str, Any]:
+    """Read daily rows and return an auditable, non-authoritative receipt."""
+    rows = get_stock_quotes(
+        codes, freq, trade_date, start_date, end_date, start_time, end_time, count, adjust
+    )
+    exact_date = (
+        _exact_date(trade_date, start_date, end_date) if freq == DAILY_FREQ and codes else ""
+    )
+    host, port = _endpoint()
+    return {
+        "rows": rows,
+        "receipt": {
+            "provider": "free_stockdb",
+            "source": f"http://{host}:{port}/",
+            "query": {
+                "cmd": "get",
+                "t_prefix": "日k",
+                "codes": [_normalise_code(code) for code in codes],
+                "trade_date": exact_date,
+            },
+            "row_count": len(rows),
+            "manifest_status": "unavailable",
+            "formal_admission": False,
+            "production_write": False,
+        },
+    }
