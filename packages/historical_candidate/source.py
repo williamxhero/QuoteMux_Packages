@@ -383,6 +383,8 @@ def _load_daily_rows(path: Path, trade_date: str) -> list[dict[str, Any]]:
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     manifest_path = path.with_name("manifest.json")
+    if manifest_path.is_symlink():
+        raise HistoricalCandidateUnavailable("daily candidate manifest must not be a symlink")
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:

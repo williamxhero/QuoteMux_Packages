@@ -3,6 +3,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+from quotemux_packages.historical_candidate import source
+
 
 MANIFEST_PATH = (
     Path(__file__).parents[1]
@@ -45,3 +49,22 @@ def test_historical_candidate_capabilities_are_non_mergeable() -> None:
     manifest = _manifest()
     by_id = {item["capability_id"]: item for item in manifest["capabilities"]}
     assert all(by_id[item]["mergeable"] is False for item in EXPECTED_CANDIDATE_CAPABILITIES)
+
+
+def test_daily_candidate_loader_rejects_symlinked_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows_path = tmp_path / "rows.json"
+    rows_path.write_text("[]", encoding="utf-8")
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text("{}", encoding="utf-8")
+
+    original_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda path: path == manifest_path or original_is_symlink(path),
+    )
+
+    with pytest.raises(source.HistoricalCandidateUnavailable, match="manifest must not be a symlink"):
+        source._load_daily_rows(rows_path, "2026-12-29")
