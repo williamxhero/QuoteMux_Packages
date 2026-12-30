@@ -120,6 +120,14 @@
       "notes": "兼容入口；正式 audited current/history weight contract 通过 query_migration 且要求显式单 instance。"
     },
     {
+      "capability_id": "indexes.members.audit_capture",
+      "default_priority": null,
+      "support_level": "native",
+      "handler_name": "capture_index_members_audit",
+      "mergeable": false,
+      "notes": "Audited historical membership snapshot with native Tushare pages and receipt"
+    },
+    {
       "capability_id": "indexes.profile",
       "default_priority": 1,
       "support_level": "native",
@@ -788,7 +796,8 @@
     "get_stock_risk_flags": "quotemux_packages.tushare.source:get_stock_risk_flags",
     "get_surveys": "quotemux_packages.tushare.source:get_surveys",
     "get_trading_calendar": "quotemux_packages.tushare.source:get_trading_calendar",
-    "get_unlock_schedules": "quotemux_packages.tushare.source:get_unlock_schedules"
+    "get_unlock_schedules": "quotemux_packages.tushare.source:get_unlock_schedules",
+    "capture_index_members_audit": "quotemux_packages.tushare.source:capture_index_members_audit"
   },
   "origin": "builtin",
   "package_root": ""

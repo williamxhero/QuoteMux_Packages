@@ -13,7 +13,7 @@ import pandas as pd
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_date_range, filter_frame_by_datetime_range, latest_n_rows, merge_cache_frame, plan_missing_ranges, read_cache_frame, write_cache_frame
 from quotemux.infra.config import DATE_FORMAT
 from quotemux.infra.provider_config import get_provider_api_key, get_provider_config_value
-from quotemux.source_packages.instance_context import current_config_value, current_secret_value
+from quotemux.source_packages.instance_context import current_config_value, current_secret_value, current_source_instance
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES, intraday_quote_cache_needs_refresh
 from platform_models import AdjFactorItem, BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, BSECodeMappingItem, ExpressItem, ForecastItem, IndexCatalogItem, IndexMemberItem, IndexQuoteItem, MarketCapitalFlowItem, NameHistoryItem, ShareholderChangeItem, StockBasicInfo, StockFinancialStatementItem, StockMarginItem, StockMoneyFlowItem, StockQuoteItem, TechnicalFactorItem, TradingCalendarItem, TradingSessionItem
 from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts
@@ -1396,6 +1396,102 @@ def query_migration(payload: object):
     if not isinstance(request, IndexMembersAuditRequest):
         raise TushareMigrationError("contract_error", "Tushare 不支持该 migration capability")
     return query_index_members(request)
+
+
+def capture_index_members_audit(index_code: str, trade_date: str) -> dict[str, object]:
+    """Capture a complete dated member snapshot using this bound Tushare instance."""
+    from datetime import date
+
+    from platform_models.migration_contracts import IndexMembersAuditRequest
+    from platform_models.provider_contracts import canonical_json_sha256
+    from quotemux_packages.tushare.index_members_contract import (
+        AUDIT_CAPTURE_CAPABILITY_ID,
+        AUDIT_CAPTURE_DATA_VERSION,
+        AUDIT_CAPTURE_SOURCE_VERSION,
+        MAX_CAPTURE_PAGES,
+        IndexMembersAuditCapture,
+        query_index_members,
+    )
+    from quotemux_packages.tushare.migration_errors import TushareMigrationError
+
+    instance = current_source_instance()
+    if instance is None or instance.package_id != "tushare" or not instance.enabled:
+        raise TushareMigrationError(
+            "contract_error", "历史指数成分 capture 要求启用的 Tushare instance context"
+        )
+    if not isinstance(index_code, str) or len(index_code) != 6 or not index_code.isdigit():
+        raise TushareMigrationError("contract_error", "index_code 必须是六位数字")
+    if not isinstance(trade_date, str):
+        raise TushareMigrationError("contract_error", "trade_date 必须是 YYYY-MM-DD")
+    try:
+        date.fromisoformat(trade_date)
+    except ValueError as exc:
+        raise TushareMigrationError("contract_error", "trade_date 必须是 YYYY-MM-DD") from exc
+
+    pages = []
+    cursor = ""
+    visited: set[str] = set()
+    event_ids: set[str] = set()
+    while True:
+        if cursor in visited or len(pages) >= MAX_CAPTURE_PAGES:
+            raise TushareMigrationError("contract_error", "历史指数成分页链重复或超过上限")
+        visited.add(cursor)
+        request = IndexMembersAuditRequest(
+            capability_id="indexes.members",
+            provider="tushare",
+            provider_instance_id=instance.instance_id,
+            cursor=cursor,
+            index_code=index_code,
+            query_mode="history",
+            as_of_date=trade_date,
+            range_start=trade_date,
+            range_end=trade_date,
+            data_version="quotemux.indexes.members.v2",
+            source_version="tushare.index_weight.v1",
+        )
+        page = query_index_members(request)
+        if page.capability_id != "indexes.members" or page.provider != "tushare":
+            raise TushareMigrationError("contract_error", "历史指数成分页身份不匹配")
+        if page.data_version != "quotemux.indexes.members.v2" or page.source_version != AUDIT_CAPTURE_SOURCE_VERSION:
+            raise TushareMigrationError("contract_error", "历史指数成分页版本不匹配")
+        if page.source != "tushare_index_weight":
+            raise TushareMigrationError("contract_error", "历史指数成分来源不匹配")
+        if page.confirmed_empty:
+            if pages or page.records or page.next_cursor:
+                raise TushareMigrationError("contract_error", "空历史指数成分页与其他页面矛盾")
+        elif not page.records:
+            raise TushareMigrationError("contract_error", "历史指数成分页既无记录也未确认空结果")
+        for record in page.records:
+            if (
+                record.data.index_code != index_code
+                or record.data.as_of_date != trade_date
+                or record.source_event_id in event_ids
+                or canonical_json_sha256(record.raw_projection) != record.raw_hash
+            ):
+                raise TushareMigrationError("contract_error", "历史指数成分记录身份、日期、重复项或摘要不匹配")
+            event_ids.add(record.source_event_id)
+        pages.append(page)
+        if not page.next_cursor:
+            break
+        cursor = page.next_cursor
+
+    unsigned = {
+        "capability_id": AUDIT_CAPTURE_CAPABILITY_ID,
+        "provider": "tushare",
+        "provider_instance_id": instance.instance_id,
+        "index_code": index_code,
+        "trade_date": trade_date,
+        "data_version": AUDIT_CAPTURE_DATA_VERSION,
+        "source_version": AUDIT_CAPTURE_SOURCE_VERSION,
+        "pages": [page.model_dump(mode="json") for page in pages],
+        "page_count": len(pages),
+        "record_count": len(event_ids),
+    }
+    result = IndexMembersAuditCapture(
+        **unsigned,
+        receipt_sha256=canonical_json_sha256(unsigned),
+    )
+    return result.model_dump(mode="json")
 
 
 def _normalize_tushare_intraday_frame(
