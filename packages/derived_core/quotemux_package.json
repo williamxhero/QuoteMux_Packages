@@ -94,6 +94,14 @@
       "notes": "基于本地股票行业分类派生板块成分。股票范围限沪深。"
     },
     {
+      "capability_id": "concepts.aliases.derive",
+      "default_priority": 1,
+      "support_level": "derived",
+      "handler_name": "derive_concept_alias_asset",
+      "mergeable": false,
+      "notes": "由已采集的 provider 概念目录与成员快照派生 canonical aliases、候选项和稳定概念 ID。handler 不访问外部来源或存储。"
+    },
+    {
       "capability_id": "concepts.quotes.daily",
       "default_priority": 5,
       "support_level": "derived",
@@ -127,6 +135,7 @@
   "secret_fields": [],
   "supports_multi_instance": false,
   "handler_targets": {
+    "derive_concept_alias_asset": "quotemux_packages.derived_core.concept_aliases:derive_concept_alias_asset",
     "derive_current_stock_bar_30m": "quotemux_packages.derived_core.source:derive_current_stock_bar_30m",
     "get_hl_signal": "quotemux_packages.derived_core.source:get_hl_signal",
     "get_nine_turn": "quotemux_packages.derived_core.source:get_nine_turn",
