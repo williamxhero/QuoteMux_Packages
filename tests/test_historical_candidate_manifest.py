@@ -68,3 +68,39 @@ def test_daily_candidate_loader_rejects_symlinked_manifest(
 
     with pytest.raises(source.HistoricalCandidateUnavailable, match="manifest must not be a symlink"):
         source._load_daily_rows(rows_path, "2026-12-29")
+
+
+@pytest.mark.parametrize(
+    ("loader_name", "arguments"),
+    [
+        ("_load_intraday_rows", ("2026-12-29", "1m")),
+        ("_load_index_rows", ()),
+        ("_load_transaction_direction_summary_rows", ("2026-12-29",)),
+        ("_load_transaction_rows", ("2026-12-29",)),
+        ("_load_adj_factor_rows", ()),
+        ("_indicator_rows", ("", "", "", "", "")),
+    ],
+)
+def test_candidate_loaders_reject_symlinked_manifests(
+    loader_name: str,
+    arguments: tuple[str, ...],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows_path = tmp_path / "rows.json"
+    rows_path.write_text("[]", encoding="utf-8")
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text("{}", encoding="utf-8")
+    if loader_name == "_indicator_rows":
+        monkeypatch.setenv("QUOTEMUX_HISTORICAL_CANDIDATE_ROOT", str(rows_path))
+
+    original_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda path: path == manifest_path or original_is_symlink(path),
+    )
+
+    loader = getattr(source, loader_name)
+    with pytest.raises(source.HistoricalCandidateUnavailable, match="manifest must not be a symlink"):
+        loader(rows_path, *arguments) if loader_name != "_indicator_rows" else loader(*arguments)

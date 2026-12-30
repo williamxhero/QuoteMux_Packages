@@ -336,6 +336,8 @@ def _load_intraday_rows(path: Path, trade_date: str, freq: str) -> list[dict[str
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     manifest_path = path.with_name("manifest.json")
+    if manifest_path.is_symlink():
+        raise HistoricalCandidateUnavailable("intraday candidate manifest must not be a symlink")
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -469,6 +471,8 @@ def _load_index_rows(path: Path) -> list[dict[str, Any]]:
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     manifest_path = path.with_name("manifest.json")
+    if manifest_path.is_symlink():
+        raise HistoricalCandidateUnavailable("index candidate manifest must not be a symlink")
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -618,8 +622,11 @@ def _transaction_direction_summary_file() -> Path:
 def _load_transaction_direction_summary_rows(path: Path, trade_date: str) -> list[dict[str, Any]]:
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
+    manifest_path = path.with_name("manifest.json")
+    if manifest_path.is_symlink():
+        raise HistoricalCandidateUnavailable("TDX direction summary manifest must not be a symlink")
     try:
-        manifest = json.loads(path.with_name("manifest.json").read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise HistoricalCandidateUnavailable("TDX direction summary manifest is invalid") from exc
     if (
@@ -662,6 +669,8 @@ def _load_transaction_rows(path: Path, trade_date: str) -> list[dict[str, Any]]:
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     manifest_path = path.with_name("manifest.json")
+    if manifest_path.is_symlink():
+        raise HistoricalCandidateUnavailable("transaction candidate manifest must not be a symlink")
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -727,6 +736,8 @@ def _load_adj_factor_rows(path: Path) -> list[dict[str, Any]]:
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     manifest_path = path.with_name("manifest.json")
+    if manifest_path.is_symlink():
+        raise HistoricalCandidateUnavailable("adjustment-factor candidate manifest must not be a symlink")
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -831,6 +842,8 @@ def _indicator_rows(code: str, codes: str, trade_date: str, start_date: str, end
         actual_date = trade_date
     else:
         manifest_path = path.with_name("manifest.json")
+        if manifest_path.is_symlink():
+            raise HistoricalCandidateUnavailable("candidate manifest must not be a symlink")
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
