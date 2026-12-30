@@ -32,11 +32,17 @@ class StockCatalogAuthorityReplayRequest:
 
 
 def replay_stock_catalog_authority(
-    request: StockCatalogAuthorityReplayRequest,
+    manifest_path: Path,
+    evidence_root: Path,
+    capture_sha256: str,
+    package_version: str,
+    contract_version: str,
+    exchanges: tuple[str, ...],
 ) -> ExchangeAuthorityCapture:
     """Replay retained evidence after checking the consumer's pinned binding."""
-    if not isinstance(request, StockCatalogAuthorityReplayRequest):
-        raise ExchangeCaptureError("contract_error", "typed catalog authority replay request is required")
+    request = StockCatalogAuthorityReplayRequest(
+        manifest_path, evidence_root, capture_sha256, package_version, contract_version, exchanges,
+    )
     if request.package_version != PACKAGE_VERSION:
         raise ExchangeCaptureError("contract_error", "package version does not match this replay handler")
     if request.contract_version != CONTRACT_VERSION:
