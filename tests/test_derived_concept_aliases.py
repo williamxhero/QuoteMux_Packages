@@ -227,3 +227,39 @@ def test_manual_ids_are_reserved_before_automatic_allocation() -> None:
     )
     ids = {group["canonical_name"]: group["concept_id"] for group in result["groups"]}
     assert ids == {"Automatic": "C2", "Manual": "C1"}
+
+
+def test_manual_rejection_blocks_transitive_auto_grouping() -> None:
+    rows = [
+        snapshot("akshare", "BK0001", "Alpha", ["000001", "600000"]),
+        snapshot("crawler_provider", "BK0002", "Alpha", ["000001", "600000"]),
+        snapshot("tushare", "BK0003", "Alpha", ["000001", "600000"]),
+    ]
+    result = derive_concept_alias_asset(
+        "20261230",
+        rows,
+        [
+            {
+                "provider": "akshare",
+                "board_type": "em",
+                "board_code": "BK0001",
+                "concept_id": "",
+                "canonical_name": "",
+                "decision": "rejected",
+            }
+        ],
+        {"next_id": 1, "signature_to_id": {}},
+    )
+    assert len(result["groups"]) == 2
+    assert any(item["status"] == "rejected" for item in result["candidates"])
+    assert any(item["status"] == "confirmed" for item in result["candidates"])
+
+
+def test_manual_decision_identity_rejects_registry_separators() -> None:
+    with pytest.raises(ValueError, match="registry separator"):
+        derive_concept_alias_asset(
+            "20261230",
+            [],
+            [{"provider": "bad\nprovider", "board_type": "em", "board_code": "BK0001", "concept_id": "", "canonical_name": "", "decision": "rejected"}],
+            {"next_id": 1, "signature_to_id": {}},
+        )

@@ -65,6 +65,10 @@ class _UnionFind:
             if left_root != right_root:
                 self.parent[right_root] = left_root
 
+    def component(self, value: int) -> set[int]:
+        root = self.find(value)
+        return {member for member in self.parent if self.find(member) == root}
+
     def groups(self) -> list[list[int]]:
         result: dict[int, list[int]] = {}
         for value in self.parent:
@@ -198,6 +202,8 @@ def _parse_decision(item: dict[str, Any]) -> dict[str, str]:
     decision = {field: item[field].strip() for field in fields}
     if any(not decision[field] for field in ("provider", "board_type", "board_code")):
         raise ValueError("manual alias decision identity must be non-empty")
+    if any("|" in decision[field] or _has_record_separator(decision[field]) for field in ("provider", "board_type", "board_code")):
+        raise ValueError("manual alias decision identity contains a registry separator")
     if decision["decision"] not in {"confirmed", "rejected"}:
         raise ValueError("manual alias decision must be confirmed or rejected")
     if decision["decision"] == "confirmed":
@@ -290,6 +296,16 @@ def _automatic_groups(
             manual = pair in _MANUAL_CONFIRMED_PAIRS
             rejected = pair in rejected_pairs
             status = "rejected" if rejected else "confirmed" if confidence >= _HIGH_CONFIDENCE or manual or direct else "review" if confidence >= _REVIEW_CONFIDENCE else "ignored"
+            if status == "confirmed":
+                left_component = union.component(left_index)
+                right_component = union.component(right_index)
+                crosses_rejection = any(
+                    tuple(sorted((_key(snapshots[left_member]), _key(snapshots[right_member])))) in rejected_pairs
+                    for left_member in left_component
+                    for right_member in right_component
+                )
+                if crosses_rejection:
+                    status = "review"
             if status != "ignored":
                 candidates.append(
                     {
