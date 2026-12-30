@@ -1,13 +1,13 @@
 """Offline verification of a retained, direct exchange lifecycle capture."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import re
 
 from quotemux_packages.exchange_official.contracts import (
-    CaptureLimits, ExchangeAuthorityCapture, ExchangeCaptureError, HttpResponse,
+    CAPTURE_FORMAT, CONTRACT_VERSION, CaptureLimits, ExchangeAuthorityCapture, ExchangeCaptureError, HttpResponse,
     PageReceipt, canonical_sha256,
 )
 from quotemux_packages.exchange_official.source import (
@@ -18,6 +18,64 @@ from quotemux_packages.exchange_official.source import (
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _RAW_PATH = re.compile(r"raw/[0-9]{4}\.raw")
 _MAX_MANIFEST_BYTES = 128 * 1024 * 1024
+PACKAGE_VERSION = "0.1.0"
+
+
+@dataclass(frozen=True)
+class StockCatalogAuthorityReplayRequest:
+    manifest_path: Path
+    evidence_root: Path
+    capture_sha256: str
+    package_version: str
+    contract_version: str
+    exchanges: tuple[str, ...]
+
+
+def replay_stock_catalog_authority(
+    manifest_path: Path,
+    evidence_root: Path,
+    capture_sha256: str,
+    package_version: str,
+    contract_version: str,
+    exchanges: tuple[str, ...],
+) -> ExchangeAuthorityCapture:
+    """Replay retained evidence after checking the consumer's pinned binding."""
+    request = StockCatalogAuthorityReplayRequest(
+        manifest_path, evidence_root, capture_sha256, package_version, contract_version, exchanges,
+    )
+    if request.package_version != PACKAGE_VERSION:
+        raise ExchangeCaptureError("contract_error", "package version does not match this replay handler")
+    if request.contract_version != CONTRACT_VERSION:
+        raise ExchangeCaptureError("contract_error", "contract version does not match this replay handler")
+    if not isinstance(request.evidence_root, Path) or not isinstance(request.manifest_path, Path):
+        raise ExchangeCaptureError("contract_error", "evidence root and manifest path must be pathlib.Path values")
+    try:
+        if request.evidence_root.is_symlink() or request.manifest_path.is_symlink():
+            raise ExchangeCaptureError("replay_error", "evidence root and manifest must not be symlinks")
+        root = request.evidence_root.resolve(strict=True)
+        manifest = request.manifest_path.resolve(strict=True)
+        if not root.is_dir() or not manifest.is_file() or manifest.parent != root:
+            raise ExchangeCaptureError("replay_error", "manifest must be a file directly under the pinned evidence root")
+        payload = json.loads(_raw_bytes(manifest, _MAX_MANIFEST_BYTES), object_pairs_hook=_json_object)
+        if payload.get("provider") != "exchange_official" or payload.get("contract_version") != request.contract_version:
+            raise ExchangeCaptureError("replay_error", "capture provider or contract identity differs")
+        if payload.get("format_version") != CAPTURE_FORMAT:
+            raise ExchangeCaptureError("replay_error", "capture format identity differs")
+        scope = payload.get("scope")
+        if not isinstance(scope, dict) or tuple(scope.get("exchanges", ())) != request.exchanges:
+            raise ExchangeCaptureError("replay_error", "capture exchange scope differs from the pinned request")
+        if scope.get("security_type") != "A_SHARE" or scope.get("lifecycle") != ["L", "P", "D"]:
+            raise ExchangeCaptureError("replay_error", "capture security or lifecycle scope is unsupported")
+        for partition in payload.get("partitions", ()):
+            for page in partition.get("pages", ()):
+                raw_path = root / page["raw_file"]
+                if raw_path.is_symlink():
+                    raise ExchangeCaptureError("replay_error", "retained raw evidence must not be redirected by symlinks")
+    except ExchangeCaptureError:
+        raise
+    except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ExchangeCaptureError("replay_error", "cannot validate pinned evidence identity") from exc
+    return replay_stock_authority(manifest, expected_capture_sha256=request.capture_sha256)
 
 
 def _raw_bytes(file: Path, maximum: int) -> bytes:
@@ -66,7 +124,10 @@ class _ReplayPages:
             if interval < self.limits.min_request_interval_seconds or started < _utc_datetime(previous.completed_at_utc):
                 raise ExchangeCaptureError("replay_error", f"retained request violates serial timing: {name}")
 
-        file = (self.root / name).resolve(strict=True)
+        unresolved_file = self.root / name
+        if unresolved_file.is_symlink() or (self.root / "raw").is_symlink():
+            raise ExchangeCaptureError("replay_error", f"raw evidence path is redirected: {name}")
+        file = unresolved_file.resolve(strict=True)
         if not file.is_relative_to(self.root):
             raise ExchangeCaptureError("replay_error", f"raw path escapes the capture directory: {name}")
         remaining_bytes = min(
