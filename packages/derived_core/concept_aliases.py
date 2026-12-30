@@ -119,7 +119,12 @@ def derive_concept_alias_asset(
         existing_id = signature_to_id.get(signature)
         if existing_id and existing_id != group.concept_id:
             raise ValueError("manual concept ID conflicts with the registry")
-        if any(concept_id == group.concept_id and old_signature != signature for old_signature, concept_id in signature_to_id.items()):
+        history = [frozenset(old.splitlines()) for old, value in signature_to_id.items() if value == group.concept_id]
+        keys = frozenset(signature.splitlines())
+        if history and (
+            any(old.isdisjoint(keys) for old in history)
+            or not any(old <= keys or keys <= old for old in history)
+        ):
             raise ValueError("manual concept ID is already assigned to another registry signature")
         signature_to_id[signature] = group.concept_id
     automatic_groups, candidates = _automatic_groups(parsed, manual_groups, rejected_pairs)
@@ -287,8 +292,28 @@ def _parse_registry(state: dict[str, Any]) -> tuple[int, dict[str, str]]:
         raise ValueError("concept registry signature map is malformed")
     if any(not _valid_signature(signature) for signature in raw_map):
         raise ValueError("concept registry contains a malformed signature")
-    if len(set(raw_map.values())) != len(raw_map):
-        raise ValueError("concept registry contains conflicting IDs")
+    # Growth and contraction retain prior signatures. Each ID must form a
+    # connected history under the same subset relation used by _assign_ids.
+    histories: dict[str, list[frozenset[str]]] = {}
+    for signature, concept_id in raw_map.items():
+        histories.setdefault(concept_id, []).append(frozenset(signature.splitlines()))
+    for history in histories.values():
+        # Disjoint signatures can become active simultaneously after a split.
+        # They must never share a permanent ID, even via a larger bridge group.
+        if any(left.isdisjoint(right) for i, left in enumerate(history) for right in history[i + 1:]):
+            raise ValueError("concept registry contains conflicting IDs")
+        pending = [history.pop()]
+        while pending and history:
+            current = pending.pop()
+            remaining = []
+            for keys in history:
+                if current <= keys or keys <= current:
+                    pending.append(keys)
+                else:
+                    remaining.append(keys)
+            history = remaining
+        if history:
+            raise ValueError("concept registry contains conflicting IDs")
     minimum = max((_id_number(value) for value in raw_map.values()), default=0) + 1
     return max(raw_next, minimum), dict(raw_map)
 
@@ -414,20 +439,31 @@ def _group(concept_id: str, canonical_name: str, snapshots: list[_Snapshot]) -> 
 def _assign_ids(groups: list[_Group], next_id: int, signature_to_id: dict[str, str]) -> tuple[list[_Group], int, dict[str, str]]:
     old = dict(signature_to_id)
     old_keys = {signature: frozenset(signature.splitlines()) for signature in old}
+    histories: dict[str, list[frozenset[str]]] = {}
+    for signature, value in old.items():
+        histories.setdefault(value, []).append(old_keys[signature])
     ordered = sorted(groups, key=lambda group: (group.start_date or "99999999", _normalize_name(group.canonical_name), _signature(group)))
     used: set[str] = set()
     reserved = set(old.values())
+    # A split must not let a new subset take the ID of an exact match
+    # that happens to sort later. Historical bindings are immutable.
+    exact_ids = [old[_signature(group)] for group in ordered if _signature(group) in old]
+    if len(set(exact_ids)) != len(exact_ids):
+        raise ValueError("active concept signatures have conflicting IDs")
+    claimed = set(exact_ids)
     result: list[_Group] = []
     for group in ordered:
         signature = _signature(group)
         concept_id = old.get(signature, "")
-        if not concept_id or concept_id in used:
+        if not concept_id:
             keys = frozenset(signature.splitlines())
             choices: list[tuple[int, int, str]] = []
             for previous, previous_id in old.items():
-                if previous_id in used:
+                if previous_id in used or previous_id in claimed:
                     continue
                 previous_keys = old_keys[previous]
+                if any(keys.isdisjoint(prior) for prior in histories[previous_id]):
+                    continue
                 if previous_keys and previous_keys.issubset(keys):
                     choices.append((0, -len(previous_keys), previous_id))
                 elif keys and keys.issubset(previous_keys):
@@ -572,7 +608,7 @@ def _valid_signature(value: str) -> bool:
         fields = part.split("|")
         if len(fields) != 3 or any(not field or field.strip() != field for field in fields):
             return False
-    return len(parts) == len(set(parts))
+    return parts == sorted(set(parts))
 
 
 def _has_record_separator(value: str) -> bool:
