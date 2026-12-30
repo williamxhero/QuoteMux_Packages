@@ -126,7 +126,11 @@ def _query(
     return call_provider_api(
         "free_stockdb",
         "quotes.daily",
-        lambda: _query_http(code, trade_date, endpoint=endpoint, session=session),
+        lambda: (
+            _query_http(code, trade_date, session=session)
+            if endpoint is None
+            else _query_http(code, trade_date, endpoint=endpoint, session=session)
+        ),
     )
 
 
@@ -274,7 +278,16 @@ def get_stock_quotes_with_receipt(
     adjust: str,
 ) -> dict[str, Any]:
     """Read daily rows and return an auditable, non-authoritative receipt."""
-    endpoint = _endpoint() if codes and freq == DAILY_FREQ else None
+    endpoint = None
+    if codes and freq == DAILY_FREQ:
+        if count is not None and (isinstance(count, bool) or not isinstance(count, int) or count < 0):
+            raise FreeStockdbError("count must be a non-negative integer")
+        if adjust not in {"", "none"}:
+            raise FreeStockdbError("free-stockdb supports unadjusted daily quotes only")
+        _exact_date(trade_date, start_date, end_date)
+        for code in codes:
+            _normalise_code(code)
+        endpoint = _endpoint()
     rows = _get_stock_quotes(
         codes, freq, trade_date, start_date, end_date, start_time, end_time, count, adjust,
         endpoint=endpoint,
