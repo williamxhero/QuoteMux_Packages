@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import copy
+import json
+from importlib.resources import files
 
 import pytest
-
-from packages.derived_core.concept_aliases import derive_concept_alias_asset
+from quotemux_packages.derived_core.concept_aliases import derive_concept_alias_asset
 
 
 def snapshot(provider: str, code: str, name: str, members: list[str], **extra: object) -> dict[str, object]:
@@ -30,10 +31,7 @@ def run(snapshots: list[dict[str, object]], registry: dict[str, object] | None =
 
 
 def test_manifest_declares_pure_derived_alias_capability() -> None:
-    import json
-    from pathlib import Path
-
-    manifest = json.loads(Path(__file__).parents[1].joinpath("packages", "derived_core", "quotemux_package.json").read_text(encoding="utf-8"))
+    manifest = json.loads(files("quotemux_packages.derived_core").joinpath("quotemux_package.json").read_text(encoding="utf-8"))
     capability = next(item for item in manifest["capabilities"] if item["capability_id"] == "concepts.aliases.derive")
     assert capability["support_level"] == "derived"
     assert capability["handler_name"] == "derive_concept_alias_asset"
