@@ -327,7 +327,8 @@ def get_stock_quotes_with_receipt(
         "receipt": {
             "provider": "a_stock_data",
             "source": "tdx.daily.zip",
-            "requested_codes": [normalize_stock_code(code) for code in codes],
+            "requested_codes": list(codes),
+            "normalized_codes": [normalize_stock_code(code) for code in codes],
             "query": {
                 "freq": freq,
                 "trade_date": trade_date,

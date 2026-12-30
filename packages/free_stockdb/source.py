@@ -315,6 +315,7 @@ def get_stock_quotes_with_receipt(
                 "count": count,
                 "adjust": adjust,
             },
+            "requested_codes": list(codes),
             "row_count": len(rows),
             "manifest_status": "unavailable",
             "formal_admission": False,
