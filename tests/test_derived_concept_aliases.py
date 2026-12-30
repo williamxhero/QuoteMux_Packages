@@ -105,8 +105,8 @@ def test_filters_out_non_shsz_and_invalid_venue_members() -> None:
                 "akshare",
                 "BK0001",
                 "SHSZ Scope",
-                ["000001", "600000", "430001", "900901", "688001", "000002"],
-                member_markets={"000001": "SZSE", "600000": "SHSE", "000002": "SHSE"},
+                ["000001", "600000", "430001", "900901", "688001", "000002", "000003"],
+                member_markets={"000001": "SZSE", "600000": "SHSE", "000002": "SHSE", "000003": "TEST"},
             )
         ]
     )

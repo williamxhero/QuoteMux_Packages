@@ -365,7 +365,10 @@ def _ordinary_a_code(value: Any, supplied_market: str = "") -> str:
     if market is None:
         return ""
     supplied_market = supplied_market.strip().upper()
-    venue = {"SH": "SHSE", "SHSE": "SHSE", "SSE": "SHSE", "SZ": "SZSE", "SZSE": "SZSE", "XSHE": "SZSE", "XSHG": "SHSE"}.get(supplied_market, "")
+    venues = {"SH": "SHSE", "SHSE": "SHSE", "SSE": "SHSE", "SZ": "SZSE", "SZSE": "SZSE", "XSHE": "SZSE", "XSHG": "SHSE"}
+    venue = venues.get(supplied_market, "")
+    if supplied_market and not venue:
+        return ""
     if venue and venue != market:
         return ""
     return code
