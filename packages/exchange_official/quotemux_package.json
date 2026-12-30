@@ -15,6 +15,13 @@
       "notes": "Auditable SHSE/SZSE L/P/D lifecycle observation. The result is source evidence only and requires downstream authority admission."
     },
     {
+      "capability_id": "stocks.catalog.authority.replay",
+      "support_level": "native",
+      "handler_name": "replay_stock_catalog_authority",
+      "mergeable": false,
+      "notes": "Offline verification of a pinned SHSE/SZSE lifecycle capture. Replay performs no acquisition, publication, or database writes."
+    },
+    {
       "capability_id": "stocks.reference.bse_code_mappings",
       "support_level": "native",
       "handler_name": "get_bse_code_mappings",
@@ -28,6 +35,7 @@
   "supports_multi_instance": false,
   "handler_targets": {
     "capture_stock_catalog_authority": "quotemux_packages.exchange_official:capture_stock_catalog_authority",
+    "replay_stock_catalog_authority": "quotemux_packages.exchange_official:replay_stock_catalog_authority",
     "capture_stock_authority": "quotemux_packages.exchange_official:capture_stock_authority",
     "get_bse_code_mappings": "quotemux_packages.exchange_official.bse_code_mappings:get_bse_code_mappings",
     "get_official_trading_calendar": "quotemux_packages.exchange_official.calendar:get_official_trading_calendar"
