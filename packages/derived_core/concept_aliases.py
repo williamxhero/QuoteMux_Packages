@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import date
 from difflib import SequenceMatcher
+from hashlib import sha256
 from typing import Any
 
 from .._stock_scope import a_stock_market_for_code
@@ -97,6 +99,9 @@ def derive_concept_alias_asset(
         raise TypeError("concept snapshots must be mappings")
     if any(not isinstance(item, dict) for item in manual_decisions):
         raise TypeError("manual alias decisions must be mappings")
+    input_receipt = _input_receipt(
+        trade_date, snapshots, manual_decisions, registry_state
+    )
     actual_date = _date(trade_date) if isinstance(trade_date, str) else ""
     if not actual_date:
         raise ValueError("concept alias trade date must be YYYYMMDD")
@@ -140,7 +145,59 @@ def derive_concept_alias_asset(
         ],
         "candidates": candidates,
         "registry_state": {"next_id": next_id, "signature_to_id": dict(sorted(signature_to_id.items()))},
+        "input_receipt": input_receipt,
     }
+
+
+def _input_receipt(
+    trade_date: str,
+    snapshots: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    manual_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    registry_state: dict[str, Any],
+) -> dict[str, Any]:
+    canonical_snapshots = []
+    for item in snapshots:
+        snapshot = dict(item)
+        member_codes = snapshot.get("member_stock_codes")
+        if isinstance(member_codes, (list, tuple, set, frozenset)):
+            snapshot["member_stock_codes"] = sorted(
+                member_codes, key=lambda value: (type(value).__name__, repr(value))
+            )
+        canonical_snapshots.append(snapshot)
+    canonical_snapshots.sort(
+        key=lambda item: tuple(
+            (type(item.get(field)).__name__, repr(item.get(field)))
+            for field in ("provider", "board_type", "board_code")
+        )
+    )
+    canonical_decisions = sorted(
+        (dict(item) for item in manual_decisions),
+        key=lambda item: tuple(
+            (type(item.get(field)).__name__, repr(item.get(field)))
+            for field in ("provider", "board_type", "board_code", "concept_id", "decision")
+        ),
+    )
+    payload = {
+        "trade_date": trade_date,
+        "snapshots": canonical_snapshots,
+        "manual_decisions": canonical_decisions,
+        "registry_state": registry_state,
+    }
+
+    def encode_supported_collections(value: object) -> object:
+        if isinstance(value, (set, frozenset)):
+            return sorted(value)
+        raise TypeError(f"unsupported concept alias receipt input type: {type(value).__name__}")
+
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=encode_supported_collections,
+    ).encode("utf-8")
+    return {"snapshot_count": len(snapshots), "sha256": sha256(canonical).hexdigest()}
 
 
 def _parse_snapshot(item: dict[str, Any], trade_date: str) -> _Snapshot:
