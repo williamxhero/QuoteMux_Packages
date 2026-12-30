@@ -6,9 +6,14 @@ from quotemux_packages.exchange_official.source import (
     capture_stock_authority,
     capture_stock_catalog_authority,
 )
-from quotemux_packages.exchange_official.replay import replay_stock_authority
+from quotemux_packages.exchange_official.replay import (
+    StockCatalogAuthorityReplayRequest,
+    replay_stock_authority,
+    replay_stock_catalog_authority,
+)
 
 __all__ = ["CaptureLimits", "ExchangeAuthorityCapture", "ExchangeCaptureError", "HttpRequest", "HttpResponse",
            "NormalizedAuthorityItem", "PageReceipt", "PartitionReceipt", "capture_stock_authority",
            "capture_stock_catalog_authority",
-           "replay_stock_authority"]
+           "replay_stock_authority", "StockCatalogAuthorityReplayRequest",
+           "replay_stock_catalog_authority"]
