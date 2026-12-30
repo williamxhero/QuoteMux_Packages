@@ -1517,84 +1517,6 @@ def _amount_yuan_to_yi(value: float | None) -> float | None:
     return float(value) / 100000000.0
 
 
-def _selected_tushare_money_flow_instance():
-    """Return Tushare only when selected first by the active batch-flow policy."""
-    from quotemux.settings import QuoteMuxSettings
-
-    instances = QuoteMuxSettings().get_contract_source_instances(
-        "stocks.indicators.money_flow.batch",
-        ("tushare", "akshare"),
-    )
-    if not instances:
-        return None
-    selected = instances[0]
-    if selected.package_id != "tushare" or not selected.enabled:
-        return None
-    return selected
-
-
-def _tushare_daily_stock_money_flow(date_value: str, member_codes: set[str]) -> pd.DataFrame:
-    member_codes = {normalized for code in member_codes if (normalized := _stock_identity(code))}
-    if not member_codes:
-        return pd.DataFrame()
-
-    try:
-        source_instance = _selected_tushare_money_flow_instance()
-        if source_instance is None:
-            return pd.DataFrame()
-
-        request_date = date_value.replace("-", "")
-        from quotemux.infra.common import stock_code_to_ts
-        from quotemux.source_packages.instance_context import use_source_instance
-        from quotemux_packages.tushare.source import call_tushare_api, get_ts_pro
-
-        with use_source_instance(source_instance):
-            pro = get_ts_pro(instance_only=True)
-            if pro is None:
-                return pd.DataFrame()
-            frame = call_tushare_api("moneyflow", pro.moneyflow, trade_date=request_date)
-    except Exception:
-        return pd.DataFrame()
-    if frame is None or frame.empty:
-        return pd.DataFrame()
-    work = frame.copy()
-    if "ts_code" not in work.columns or "trade_date" not in work.columns:
-        return pd.DataFrame()
-    member_ts_codes = {stock_code_to_ts(code) for code in member_codes if stock_code_to_ts(code) != ""}
-    work = work[work["ts_code"].astype(str).isin(member_ts_codes)]
-    if work.empty:
-        return pd.DataFrame()
-    for column_name in ("buy_lg_amount", "buy_elg_amount", "sell_lg_amount", "sell_elg_amount", "net_mf_amount"):
-        if column_name not in work.columns:
-            work[column_name] = 0
-    result = pd.DataFrame(
-        [
-            {
-                "trade_date": date_value,
-                "main_inflow": _amount_wan_to_yuan(pd.to_numeric(work["buy_lg_amount"], errors="coerce").fillna(0).sum() + pd.to_numeric(work["buy_elg_amount"], errors="coerce").fillna(0).sum()),
-                "main_outflow": _amount_wan_to_yuan(pd.to_numeric(work["sell_lg_amount"], errors="coerce").fillna(0).sum() + pd.to_numeric(work["sell_elg_amount"], errors="coerce").fillna(0).sum()),
-                "net_inflow": _amount_wan_to_yuan(pd.to_numeric(work["net_mf_amount"], errors="coerce").fillna(0).sum()),
-            }
-        ]
-    )
-    return result
-
-
-def _aggregate_board_money_flow(normalized: str, scope: str, date_value: str, codes: list[str]) -> BoardMoneyFlowItem | None:
-    members = {normalized for code in codes if (normalized := _stock_identity(code))}
-    if not members:
-        return None
-    fast_frame = _tushare_daily_stock_money_flow(date_value, members)
-    if fast_frame.empty:
-        return None
-    inflow = _sum_optional_column(fast_frame, "main_inflow")
-    outflow = _sum_optional_column(fast_frame, "main_outflow")
-    net_inflow = _sum_optional_column(fast_frame, "net_inflow")
-    if inflow is None and outflow is None and net_inflow is None:
-        return None
-    return BoardMoneyFlowItem(board_code=normalized, trade_date=date_value, scope=scope, inflow=_amount_yuan_to_yi(inflow), outflow=_amount_yuan_to_yi(outflow), net_inflow=_amount_yuan_to_yi(net_inflow))
-
-
 def get_board_money_flow(board_code: str, trade_date: str, start_date: str, end_date: str, scope: str) -> list[BoardMoneyFlowItem]:
     from datetime import timedelta
 
@@ -1630,10 +1552,6 @@ def get_board_money_flow(board_code: str, trade_date: str, start_date: str, end_
         member_items = quote_mux.concepts.get_members(normalized, date_value)
         codes = list(dict.fromkeys(filter(None, map(_item_code, member_items))))
         if codes == []:
-            continue
-        fast_item = _aggregate_board_money_flow(normalized, scope, date_value, codes)
-        if fast_item is not None:
-            rows.append(fast_item)
             continue
         flow_items = quote_mux.stocks.get_money_flow_batch(",".join(codes), date_value, "main")
         members = set(codes)
