@@ -1,11 +1,19 @@
 {
   "package_id": "derived_core",
-  "version": "2026.8.5",
+  "version": "2026.8.6",
   "source_name": "derived_core",
   "display_name": "Derived Core",
   "description": "通过 QuoteMux 基础 API 派生数据的内置聚合源。",
   "enabled_by_default": true,
   "capabilities": [
+    {
+      "capability_id": "stocks.quotes.current.30m.derive",
+      "default_priority": 1,
+      "support_level": "derived",
+      "handler_name": "derive_current_stock_bar_30m",
+      "mergeable": false,
+      "notes": "只使用同一沪深 A 股的连续已固化分钟与最后一条已提交的当前分钟派生 30m 行情，并返回输入观测版本。"
+    },
     {
       "capability_id": "markets.trading.open_auctions",
       "support_level": "derived",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timedelta
+from math import isfinite
 
 import pandas as pd
 
@@ -44,34 +45,59 @@ class CurrentPeriodDataIncomplete(ValueError):
 
 def derive_current_stock_bar_30m(code: str, expected_interval_starts: list[str], minute_bars: list[dict[str, object]]) -> dict[str, object]:
     """Derive one mutable 30m Bar only from a complete elapsed 1m prefix."""
-    normalized_code = scoped_stock_code(code) if code.strip() else ""
-    if normalized_code == "" or expected_interval_starts == []:
-        raise CurrentPeriodDataIncomplete("current 30m Bar has no expected elapsed minutes")
-    by_start = {
-        str(item.get("interval_start", "")): item
-        for item in minute_bars
-        if _stock_identity(item.get("code", normalized_code), item.get("market"), item.get("stock_market"), item.get("exchange")) == normalized_code
-    }
-    missing = [start for start in expected_interval_starts if start not in by_start]
-    if missing:
-        raise CurrentPeriodDataIncomplete(f"current 30m Bar has unexplained elapsed minutes: {','.join(missing)}")
-    selected = [by_start[start] for start in expected_interval_starts]
+    if not isinstance(expected_interval_starts, list) or not 1 <= len(expected_interval_starts) <= 30:
+        raise CurrentPeriodDataIncomplete("expected a 1 to 30 minute prefix")
+    if not isinstance(minute_bars, list) or len(minute_bars) != len(expected_interval_starts):
+        raise CurrentPeriodDataIncomplete("current 30m Bar requires exactly one row per expected minute")
     try:
-        opens = [float(item["open"]) for item in selected]
-        highs = [float(item["high"]) for item in selected]
-        lows = [float(item["low"]) for item in selected]
-        closes = [float(item["close"]) for item in selected]
-        volumes = [int(float(item["volume"])) for item in selected]
-        amounts = [float(item["amount"]) for item in selected]
-    except (KeyError, TypeError, ValueError) as exc:
-        raise CurrentPeriodDataIncomplete("current 30m Bar has malformed elapsed 1m inputs") from exc
-    if any(volume < 0 for volume in volumes) or any(amount < 0 for amount in amounts):
-        raise CurrentPeriodDataIncomplete("current 30m Bar has invalid elapsed 1m inputs")
+        normalized_code = scoped_stock_code(code)
+        start = datetime.fromisoformat(expected_interval_starts[0])
+    except (TypeError, ValueError) as exc:
+        raise CurrentPeriodDataIncomplete("invalid stock or interval start") from exc
+    if (
+        start.utcoffset() != timedelta(hours=8) or start.second or start.microsecond
+        or start.hour * 60 + start.minute not in {570, 600, 630, 660, 780, 810, 840, 870}
+    ):
+        raise CurrentPeriodDataIncomplete("expected a Shanghai trading-session 30m boundary")
+    versions: list[str] = []
+    prices: list[tuple[float, float, float, float]] = []
+    volume = 0
+    amount = 0.0
+    for index, row in enumerate(minute_bars):
+        expected = (start + timedelta(minutes=index)).isoformat()
+        if (
+            not isinstance(row, dict) or expected_interval_starts[index] != expected
+            or row.get("interval_start") != expected or row.get("freq") != "1m"
+            or row.get("is_final") is not (index < len(minute_bars) - 1)
+            or _stock_identity(row.get("code"), row.get("market"), row.get("stock_market"), row.get("exchange")) != normalized_code
+        ):
+            raise CurrentPeriodDataIncomplete("invalid minute identity, order or finality")
+        version = row.get("observation_version")
+        if not isinstance(version, str) or not version.strip():
+            raise CurrentPeriodDataIncomplete("missing minute observation version")
+        versions.append(version)
+        try:
+            fields = [row[k] for k in ("open", "high", "low", "close", "volume", "amount")]
+            if any(type(value) not in (float, int) or not isfinite(value) for value in fields):
+                raise ValueError("non-finite or non-numeric value")
+            opening, high, low, close, shares, turnover = fields
+            if not (0 < low <= min(opening, close) <= max(opening, close) <= high):
+                raise ValueError("inconsistent minute price range")
+            if shares < 0 or shares != int(shares) or turnover < 0:
+                raise ValueError("invalid minute volume or turnover")
+            prices.append((opening, high, low, close))
+            volume += int(shares)
+            amount += turnover
+            if not isfinite(amount) or not isfinite(volume):
+                raise ValueError("aggregate overflow")
+        except (KeyError, OverflowError, ValueError) as exc:
+            raise CurrentPeriodDataIncomplete("malformed minute OHLCVA") from exc
     return {
-        "code": normalized_code,
-        "interval_start": expected_interval_starts[0],
-        "open": opens[0], "high": max(highs), "low": min(lows), "close": closes[-1],
-        "volume": sum(volumes), "amount": sum(amounts), "source_semantics": "derived",
+        "code": normalized_code, "interval_start": expected_interval_starts[0],
+        "open": prices[0][0], "high": max(p[1] for p in prices),
+        "low": min(p[2] for p in prices), "close": prices[-1][3],
+        "volume": volume, "amount": amount, "source_semantics": "derived",
+        "input_observation_versions": versions,
     }
 
 
