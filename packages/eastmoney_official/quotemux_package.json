@@ -4,6 +4,7 @@
   "source_name": "eastmoney_official",
   "display_name": "东方财富官方数据",
   "description": "QuoteMux P0 公司资料、股本结构和三大财务报表 Provider；旧 Eastmoney ann 披露实现仅保留为未 accepted 迁移对照。",
+  "enabled_by_default": true,
   "capabilities": [
     {
       "capability_id": "stocks.profile.company",
@@ -42,6 +43,7 @@
     },
     {
       "capability_id": "funds.etf.profile",
+      "default_priority": 1,
       "support_level": "native",
       "handler_name": "query_migration",
       "mergeable": false,

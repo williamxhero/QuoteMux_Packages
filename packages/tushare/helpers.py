@@ -25,11 +25,13 @@ def constituent_code(row: pd.Series) -> str:
     return scoped_constituent_code(row, fields)
 
 
-def query_frame(api_name: str, **kwargs: object) -> pd.DataFrame:
+def query_frame(api_name: str, *, require_result: bool = False, **kwargs: object) -> pd.DataFrame:
     from .source import get_ts_pro
 
-    pro = get_ts_pro()
+    pro = get_ts_pro(instance_only=True) if require_result else get_ts_pro()
     if pro is None:
+        if require_result:
+            raise RuntimeError(f"Tushare {api_name} requires a configured source instance")
         return pd.DataFrame()
     fetcher = getattr(pro, api_name, None)
     try:
@@ -38,7 +40,11 @@ def query_frame(api_name: str, **kwargs: object) -> pd.DataFrame:
         else:
             df = call_tushare_api(api_name, pro.query, api_name, **kwargs)
     except Exception:
+        if require_result:
+            raise
         return pd.DataFrame()
+    if require_result and not isinstance(df, pd.DataFrame):
+        raise RuntimeError(f"Tushare {api_name} did not return a data frame")
     if df is None or df.empty:
         return pd.DataFrame()
     return df.copy()
@@ -134,9 +140,9 @@ def read_cached_ranges(
     return merged_cache
 
 
-def read_cached_once(namespace: list[str], identity: dict[str, str], fetcher, *, cache_filter=None) -> pd.DataFrame:
+def read_cached_once(namespace: list[str], identity: dict[str, str], fetcher, *, cache_filter=None, refresh: bool = False) -> pd.DataFrame:
     cache_path = build_cache_path("tushare", namespace, identity)
-    cache_df = read_cache_frame(cache_path)
+    cache_df = pd.DataFrame() if refresh else read_cache_frame(cache_path)
     if cache_filter is not None:
         cache_df = cache_filter(cache_df)
     if not cache_df.empty:

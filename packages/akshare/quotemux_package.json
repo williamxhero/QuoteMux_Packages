@@ -4,9 +4,12 @@
   "source_name": "akshare",
   "display_name": "AKShare",
   "description": "AKShare 数据源。",
+  "enabled_by_default": true,
+  "concept_alias_types": ["em", "ths"],
   "capabilities": [
     {
       "capability_id": "concepts.catalog",
+      "default_priority": 3,
       "support_level": "native",
       "handler_name": "get_concept_catalog",
       "mergeable": true,
@@ -14,6 +17,7 @@
     },
     {
       "capability_id": "concepts.indicators.money_flow",
+      "default_priority": 1,
       "support_level": "partial",
       "handler_name": "get_concept_money_flow",
       "mergeable": true,
@@ -21,6 +25,7 @@
     },
     {
       "capability_id": "concepts.indicators.money_flow.snapshot",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_concept_daily_money_flow_snapshot",
       "mergeable": true,
@@ -28,6 +33,7 @@
     },
     {
       "capability_id": "concepts.members",
+      "default_priority": 4,
       "support_level": "native",
       "handler_name": "get_concept_members",
       "mergeable": true,
@@ -35,6 +41,7 @@
     },
     {
       "capability_id": "concepts.profile",
+      "default_priority": 2,
       "support_level": "derived",
       "handler_name": "get_concept_profile",
       "mergeable": true,
@@ -42,6 +49,7 @@
     },
     {
       "capability_id": "concepts.quotes.daily",
+      "default_priority": 4,
       "support_level": "native",
       "handler_name": "get_concept_quotes",
       "mergeable": true,
@@ -49,6 +57,7 @@
     },
     {
       "capability_id": "concepts.reference.categories",
+      "default_priority": 2,
       "support_level": "derived",
       "handler_name": "get_concept_categories",
       "mergeable": true,
@@ -56,6 +65,7 @@
     },
     {
       "capability_id": "indexes.members",
+      "default_priority": 4,
       "support_level": "native",
       "handler_name": "get_index_members",
       "mergeable": true,
@@ -63,6 +73,7 @@
     },
     {
       "capability_id": "indexes.quotes.daily",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_index_quotes",
       "mergeable": true,
@@ -70,6 +81,7 @@
     },
     {
       "capability_id": "markets.calendar.trading",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_trading_calendar",
       "mergeable": true,
@@ -77,6 +89,7 @@
     },
     {
       "capability_id": "markets.connect.capital_flow",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_connect_capital_flow",
       "mergeable": true,
@@ -84,6 +97,7 @@
     },
     {
       "capability_id": "markets.events.block_trades",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_block_trades",
       "mergeable": true,
@@ -91,6 +105,7 @@
     },
     {
       "capability_id": "markets.events.news",
+      "default_priority": 1,
       "support_level": "partial",
       "handler_name": "get_news_events",
       "mergeable": true,
@@ -98,13 +113,15 @@
     },
     {
       "capability_id": "markets.indicators.main_capital_flow",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_market_capital_flow",
       "mergeable": true,
-      "notes": "东方财富大盘资金流"
+      "notes": "东方财富 stock_market_fund_flow 直出沪深大盘主力净额，单位为元"
     },
     {
       "capability_id": "markets.participants.dragon_tiger",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_dragon_tiger",
       "mergeable": true,
@@ -112,6 +129,7 @@
     },
     {
       "capability_id": "markets.participants.dragon_tiger.institutions",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_dragon_tiger_institutions",
       "mergeable": true,
@@ -119,6 +137,7 @@
     },
     {
       "capability_id": "markets.participants.hot_money.details",
+      "default_priority": 1,
       "support_level": "partial",
       "handler_name": "get_hot_money_details",
       "mergeable": true,
@@ -126,6 +145,7 @@
     },
     {
       "capability_id": "markets.trading.open_auctions",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_market_open_auctions",
       "mergeable": true,
@@ -133,6 +153,7 @@
     },
     {
       "capability_id": "stocks.corporate_actions.dividends",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_dividends",
       "mergeable": true,
@@ -140,6 +161,7 @@
     },
     {
       "capability_id": "stocks.corporate_actions.repurchases",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_repurchases",
       "mergeable": true,
@@ -147,6 +169,7 @@
     },
     {
       "capability_id": "stocks.corporate_actions.rights_issues",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_rights_issues",
       "mergeable": true,
@@ -154,6 +177,7 @@
     },
     {
       "capability_id": "stocks.corporate_actions.share_changes",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_share_changes",
       "mergeable": true,
@@ -161,6 +185,7 @@
     },
     {
       "capability_id": "stocks.corporate_actions.unlock_schedules",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_unlock_schedules",
       "mergeable": true,
@@ -168,6 +193,7 @@
     },
     {
       "capability_id": "stocks.indicators.money_flow",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_stock_money_flow",
       "mergeable": true,
@@ -175,6 +201,7 @@
     },
     {
       "capability_id": "stocks.finance.disclosure_dates",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_disclosure_dates",
       "mergeable": true,
@@ -182,6 +209,7 @@
     },
     {
       "capability_id": "stocks.finance.express",
+      "default_priority": 3,
       "support_level": "native",
       "handler_name": "get_express",
       "mergeable": true,
@@ -189,6 +217,7 @@
     },
     {
       "capability_id": "stocks.finance.forecasts",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_forecasts",
       "mergeable": true,
@@ -196,6 +225,7 @@
     },
     {
       "capability_id": "stocks.finance.indicators",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_stock_finance_indicators",
       "mergeable": true,
@@ -203,6 +233,7 @@
     },
     {
       "capability_id": "stocks.finance.main_business",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_main_business",
       "mergeable": true,
@@ -210,6 +241,7 @@
     },
     {
       "capability_id": "stocks.finance.statements",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_stock_financial_statements",
       "mergeable": true,
@@ -217,6 +249,7 @@
     },
     {
       "capability_id": "stocks.ownership.hk_connect_holdings",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_hk_connect_holdings",
       "mergeable": true,
@@ -224,6 +257,7 @@
     },
     {
       "capability_id": "stocks.ownership.pledges.details",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_pledge_details",
       "mergeable": true,
@@ -231,6 +265,7 @@
     },
     {
       "capability_id": "stocks.ownership.pledges.stats",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_pledge_stats",
       "mergeable": true,
@@ -238,6 +273,7 @@
     },
     {
       "capability_id": "stocks.ownership.shareholders.count",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_shareholder_count",
       "mergeable": true,
@@ -245,6 +281,7 @@
     },
     {
       "capability_id": "stocks.ownership.shareholders.top10",
+      "default_priority": 1,
       "support_level": "native",
       "handler_name": "get_shareholder_top10",
       "mergeable": true,
@@ -252,6 +289,7 @@
     },
     {
       "capability_id": "stocks.ownership.shareholders.top10_float",
+      "default_priority": 1,
       "support_level": "native",
       "handler_name": "get_shareholder_top10",
       "mergeable": true,
@@ -259,6 +297,7 @@
     },
     {
       "capability_id": "stocks.profile.company",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_company_profile",
       "mergeable": true,
@@ -266,6 +305,7 @@
     },
     {
       "capability_id": "rankings.research.reports",
+      "default_priority": 1,
       "support_level": "partial",
       "handler_name": "get_rank_research_reports",
       "mergeable": true,
@@ -273,6 +313,7 @@
     },
     {
       "capability_id": "stocks.research.reports",
+      "default_priority": 1,
       "support_level": "partial",
       "handler_name": "get_research_reports",
       "mergeable": true,
@@ -280,6 +321,7 @@
     },
     {
       "capability_id": "stocks.research.surveys",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_surveys",
       "mergeable": true,
@@ -287,6 +329,7 @@
     },
     {
       "capability_id": "stocks.factors.adj",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_adj_factors",
       "mergeable": true,
@@ -294,6 +337,7 @@
     },
     {
       "capability_id": "stocks.quotes.daily",
+      "default_priority": 4,
       "support_level": "native",
       "handler_name": "get_stock_quotes",
       "mergeable": true,
@@ -301,6 +345,7 @@
     },
     {
       "capability_id": "funds.etf.quotes.daily",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_etf_daily_quotes",
       "mergeable": true,
@@ -308,6 +353,7 @@
     },
     {
       "capability_id": "stocks.quotes.daily_snapshot",
+      "default_priority": 4,
       "support_level": "partial",
       "handler_name": "get_stock_daily_snapshot_full",
       "mergeable": true,
@@ -315,6 +361,7 @@
     },
     {
       "capability_id": "stocks.signals.limit_order_amount",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_limit_order_amount",
       "mergeable": true,
@@ -322,6 +369,7 @@
     },
     {
       "capability_id": "stocks.quotes.intraday",
+      "default_priority": 4,
       "support_level": "native",
       "handler_name": "get_stock_quotes",
       "mergeable": true,
@@ -329,6 +377,7 @@
     },
     {
       "capability_id": "stocks.quotes.auctions",
+      "default_priority": 1,
       "support_level": "partial",
       "handler_name": "get_auctions",
       "mergeable": true,
@@ -338,7 +387,9 @@
   "capability_tags": [
     "provider",
     "http",
-    "markets.events.news:shsz_stock_binding_v1"
+    "markets.events.news:shsz_stock_binding_v1",
+    "markets.indicators.main_capital_flow:shsz_native_net_cny_v1",
+    "rankings.research.reports:shsz_ordinary_a_v1"
   ],
   "config_schema": [
     {

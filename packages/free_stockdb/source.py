@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal
 import math
 from typing import Any
 
@@ -158,15 +159,35 @@ def _quote(code: str, trade_date: str, row: dict[str, Any], adjust: str) -> Stoc
     if zero_trade:
         if values["open"] != 0 or values["high"] != 0 or values["low"] != 0:
             raise FreeStockdbError("free-stockdb zero-trade row has non-zero OHLC")
-        if values["close"] not in {0, values["pre_close"]}:
+        if values["pre_close"] <= 0:
+            raise FreeStockdbError("free-stockdb prices must be positive")
+        if values["close"] != values["pre_close"]:
             raise FreeStockdbError("free-stockdb zero-trade row has invalid close")
-    elif not (values["low"] <= min(values["open"], values["close"]) <= max(values["open"], values["close"]) <= values["high"]):
-        raise FreeStockdbError("free-stockdb row has invalid OHLC bounds")
+    else:
+        if min(values[name] for name in ("low", "pre_close", "open", "close", "high")) <= 0:
+            raise FreeStockdbError("free-stockdb prices must be positive")
+        if not (values["low"] <= min(values["open"], values["close"]) <= max(values["open"], values["close"]) <= values["high"]):
+            raise FreeStockdbError("free-stockdb row has invalid OHLC bounds")
     pre_close, volume, amount = values["pre_close"], values["volume"], values["amount"]
     change = _number(row, "change")
     pct_chg = _number(row, "pct_chg", "pct_change")
+    prior = Decimal(str(pre_close))
+    delta = Decimal(str(values["close"])) - prior
+    expected_pct = delta * 100 / prior
+    # The exact-key feed reports yuan and percentage points. Allow rounding
+    # to two decimals in either field, including when both aliases appear.
+    rounding = Decimal("0.005")
+    for name, expected, tolerance in (
+        ("preclose", prior, Decimal(0)),
+        ("change", delta, rounding),
+        ("pct_chg", expected_pct, rounding),
+        ("pct_change", expected_pct, rounding),
+    ):
+        reported = _number(row, name)
+        if reported is not None and abs(Decimal(str(reported)) - expected) > tolerance:
+            raise FreeStockdbError(f"free-stockdb {name} conflicts with daily prices for {code} on {trade_date}")
     if change is None:
-        change = values["close"] - values["pre_close"]
+        change = float(delta)
     trade_time = trade_date[:4] + "-" + trade_date[4:6] + "-" + trade_date[6:]
     return StockQuoteItem(
         code=code,

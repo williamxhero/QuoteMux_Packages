@@ -114,6 +114,25 @@ def capture_stock_authority(exchanges: tuple[str, ...], *, limits: CaptureLimits
     return call_provider_api(PROVIDER, "capture_stock_authority", _capture, scope, limits, output_dir, transport)
 
 
+def capture_stock_catalog_authority(
+    exchanges: tuple[str, ...],
+    *,
+    limits: CaptureLimits = CaptureLimits(),
+    output_dir: Path | None = None,
+    transport: HttpTransport | None = None,
+) -> ExchangeAuthorityCapture:
+    """Capture the package-declared catalog authority observation.
+
+    This named capability entry point deliberately returns the native capture
+    contract. It does not promote the observation to an authority input or
+    write a catalog. Keeping the wrapper separate gives the registry a stable
+    capability handler while preserving the existing source API.
+    """
+    return capture_stock_authority(
+        exchanges, limits=limits, output_dir=output_dir, transport=transport
+    )
+
+
 class _Attempt:
     def __init__(self, limits: CaptureLimits, output_dir: Path | None, transport: HttpTransport | None) -> None:
         self.limits = limits

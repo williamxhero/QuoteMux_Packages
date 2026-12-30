@@ -4,6 +4,7 @@
   "source_name": "historical_partial_candidate",
   "display_name": "Historical partial candidates",
   "description": "显式读取来源不完整的沪深普通 A 股历史日线候选，供开发和回测诊断。",
+  "enabled_by_default": true,
   "capabilities": [
     {
       "capability_id": "stocks.quotes.daily_candidate_partial",

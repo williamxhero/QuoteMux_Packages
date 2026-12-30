@@ -4,9 +4,27 @@
   "source_name": "mootdx",
   "display_name": "Mootdx",
   "description": "Mootdx 数据源。",
+  "enabled_by_default": true,
   "capabilities": [
     {
+      "capability_id": "stocks.quotes.current.1m",
+      "default_priority": 1,
+      "support_level": "native",
+      "handler_name": "get_current_stock_bars",
+      "mergeable": false,
+      "notes": ""
+    },
+    {
+      "capability_id": "stocks.quotes.current.30m",
+      "default_priority": 1,
+      "support_level": "native",
+      "handler_name": "get_current_stock_bars",
+      "mergeable": false,
+      "notes": ""
+    },
+    {
       "capability_id": "indexes.members",
+      "default_priority": 3,
       "support_level": "native",
       "handler_name": "get_index_members",
       "mergeable": true,
@@ -14,6 +32,7 @@
     },
     {
       "capability_id": "indexes.quotes.daily",
+      "default_priority": 3,
       "support_level": "native",
       "handler_name": "get_index_quotes",
       "mergeable": true,
@@ -21,6 +40,7 @@
     },
     {
       "capability_id": "stocks.quotes.daily",
+      "default_priority": 3,
       "support_level": "native",
       "handler_name": "get_stock_quotes",
       "mergeable": true,
@@ -28,6 +48,7 @@
     },
     {
       "capability_id": "stocks.quotes.daily_snapshot",
+      "default_priority": 3,
       "support_level": "partial",
       "handler_name": "get_stock_quotes",
       "mergeable": true,
@@ -35,6 +56,7 @@
     },
     {
       "capability_id": "stocks.quotes.intraday",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_stock_quotes",
       "mergeable": true,
@@ -42,6 +64,7 @@
     },
     {
       "capability_id": "stocks.trades.transactions",
+      "default_priority": 1,
       "support_level": "native",
       "handler_name": "get_stock_transactions",
       "mergeable": false,

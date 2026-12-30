@@ -4,7 +4,16 @@
   "source_name": "exchange_official",
   "display_name": "Official exchange lifecycle observations",
   "description": "Explicitly scoped SHSE/SZSE L/P/D observations and independently approved official equity calendars. The provider also retains the BSE's 2025 code mappings.",
+  "enabled_by_default": true,
   "capabilities": [
+    {
+      "capability_id": "stocks.catalog.authority.capture",
+      "default_priority": 1,
+      "support_level": "native",
+      "handler_name": "capture_stock_catalog_authority",
+      "mergeable": false,
+      "notes": "Auditable SHSE/SZSE L/P/D lifecycle observation. The result is source evidence only and requires downstream authority admission."
+    },
     {
       "capability_id": "stocks.reference.bse_code_mappings",
       "support_level": "native",
@@ -18,6 +27,7 @@
   "secret_fields": [],
   "supports_multi_instance": false,
   "handler_targets": {
+    "capture_stock_catalog_authority": "quotemux_packages.exchange_official:capture_stock_catalog_authority",
     "capture_stock_authority": "quotemux_packages.exchange_official:capture_stock_authority",
     "get_bse_code_mappings": "quotemux_packages.exchange_official.bse_code_mappings:get_bse_code_mappings",
     "get_official_trading_calendar": "quotemux_packages.exchange_official.calendar:get_official_trading_calendar"

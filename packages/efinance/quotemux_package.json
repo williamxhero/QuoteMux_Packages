@@ -4,9 +4,19 @@
   "source_name": "efinance",
   "display_name": "EFinance",
   "description": "EFinance 数据源。",
+  "enabled_by_default": true,
   "capabilities": [
     {
+      "capability_id": "stocks.quotes.current.price",
+      "default_priority": 1,
+      "support_level": "native",
+      "handler_name": "get_current_stock_price_snapshots",
+      "mergeable": false,
+      "notes": ""
+    },
+    {
       "capability_id": "indexes.members",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_index_members",
       "mergeable": true,
@@ -21,6 +31,7 @@
     },
     {
       "capability_id": "concepts.quotes.daily",
+      "default_priority": 3,
       "support_level": "partial",
       "handler_name": "get_concept_quotes",
       "mergeable": true,
@@ -28,6 +39,7 @@
     },
     {
       "capability_id": "markets.participants.dragon_tiger",
+      "default_priority": 3,
       "support_level": "native",
       "handler_name": "get_dragon_tiger",
       "mergeable": true,
@@ -35,6 +47,7 @@
     },
     {
       "capability_id": "stocks.finance.express",
+      "default_priority": 1,
       "support_level": "partial",
       "handler_name": "get_express",
       "mergeable": true,
@@ -42,6 +55,7 @@
     },
     {
       "capability_id": "stocks.finance.indicators",
+      "default_priority": 3,
       "support_level": "partial",
       "handler_name": "get_stock_finance_indicators",
       "mergeable": true,
@@ -49,6 +63,7 @@
     },
     {
       "capability_id": "stocks.ownership.shareholders.count",
+      "default_priority": 3,
       "support_level": "partial",
       "handler_name": "get_shareholder_count",
       "mergeable": true,
@@ -56,6 +71,7 @@
     },
     {
       "capability_id": "stocks.quotes.daily",
+      "default_priority": 2,
       "support_level": "native",
       "handler_name": "get_stock_quotes",
       "mergeable": true,
@@ -63,6 +79,7 @@
     },
     {
       "capability_id": "funds.etf.quotes.daily",
+      "default_priority": 3,
       "support_level": "native",
       "handler_name": "get_etf_daily_quotes",
       "mergeable": true,
@@ -70,6 +87,7 @@
     },
     {
       "capability_id": "stocks.quotes.daily_snapshot",
+      "default_priority": 2,
       "support_level": "partial",
       "handler_name": "get_stock_daily_snapshot_full",
       "mergeable": true,
@@ -77,6 +95,7 @@
     },
     {
       "capability_id": "stocks.quotes.intraday",
+      "default_priority": 3,
       "support_level": "native",
       "handler_name": "get_stock_quotes",
       "mergeable": true,

@@ -638,12 +638,53 @@ def get_shareholder_changes(code: str, trade_date: str, start_date: str, end_dat
     return _build_shareholder_change_items([item for item in count_items if _item_code(item) == normalized])
 
 
+def _complete_hl_minutes(code: str, quotes, trade_date: str, start_date: str, end_date: str) -> list[StockQuoteItem]:
+    """Only complete, unadjusted exchange days can establish both daily extrema."""
+    from datetime import datetime
+    from math import isfinite
+
+    first = date.fromisoformat(trade_date or start_date) if trade_date or start_date else None
+    last = date.fromisoformat(trade_date or end_date) if trade_date or end_date else None
+    days: dict[date, dict[int, StockQuoteItem]] = {}
+    invalid: set[date] = set()
+    for bar in quotes:
+        if _item_code(bar) != code:
+            continue
+        try:
+            stamp = datetime.fromisoformat(bar.trade_time)
+        except (TypeError, ValueError):
+            continue
+        day = stamp.date()
+        if (first and day < first) or (last and day > last):
+            continue
+        minute = stamp.hour * 60 + stamp.minute
+        bucket = days.setdefault(day, {})
+        if (stamp.tzinfo is not None or stamp.second or stamp.microsecond
+                or not (571 <= minute <= 690 or 781 <= minute <= 900)
+                or minute in bucket or bar.freq != "1m" or bar.adjust != "none"
+                or bar.is_suspended is not False
+                or any(v is None or not isfinite(v) for v in (bar.open, bar.high, bar.low, bar.close, bar.volume, bar.amount))
+                or not (0 < bar.low <= bar.open <= bar.high and bar.low <= bar.close <= bar.high)
+                or bar.volume < 0 or bar.amount < 0
+                or (bar.volume == 0) != (bar.amount == 0)):
+            invalid.add(day)
+            continue
+        bucket[minute] = bar
+    # Empty intervals count toward session coverage but cannot establish a traded price.
+    return [
+        bucket[minute] for day, bucket in sorted(days.items())
+        if day not in invalid and len(bucket) == 240
+        for minute in sorted(bucket) if bucket[minute].volume > 0
+    ]
+
+
 def get_hl_signal(code: str, trade_date: str, start_date: str, end_date: str) -> list[HLSignalItem]:
     normalized = scoped_stock_code(code) if code.strip() else ""
     if normalized == "":
         return []
     quote_items = _quote_mux().stocks.get_quotes(_stock_quotes_request(normalized, "1m", trade_date, start_date, end_date, "none"))
-    return _build_hl_signal_items(normalized, [item for item in quote_items if _item_code(item) == normalized])
+    complete = _complete_hl_minutes(normalized, quote_items, trade_date, start_date, end_date)
+    return _build_hl_signal_items(normalized, complete)
 
 
 def get_nine_turn(code: str, freq: str, trade_date: str, start_date: str, end_date: str) -> list[NineTurnItem]:
