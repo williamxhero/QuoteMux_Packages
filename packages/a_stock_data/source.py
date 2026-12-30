@@ -283,6 +283,12 @@ def _read_quotes(
             url, content = _cached_package(ymd)
         except ValueError as exc:
             if not requested_date and "non-trading day or not published" in str(exc):
+                if archives is not None:
+                    archives.append({
+                        "trade_date": day,
+                        "status": "missing",
+                        "reason": "non-trading day or not published",
+                    })
                 continue
             raise
         try:
