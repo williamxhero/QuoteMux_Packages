@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import date
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -64,6 +65,10 @@ class _UnionFind:
             if left_root != right_root:
                 self.parent[right_root] = left_root
 
+    def component(self, value: int) -> set[int]:
+        root = self.find(value)
+        return {member for member in self.parent if self.find(member) == root}
+
     def groups(self) -> list[list[int]]:
         result: dict[int, list[int]] = {}
         for value in self.parent:
@@ -82,7 +87,17 @@ def derive_concept_alias_asset(
     The handler consumes normalized provider snapshots. It performs no provider,
     QuoteMux API, network, or storage calls.
     """
-    actual_date = _date(trade_date)
+    if not isinstance(snapshots, (list, tuple)):
+        raise TypeError("concept snapshots must be a sequence")
+    if not isinstance(manual_decisions, (list, tuple)):
+        raise TypeError("manual alias decisions must be a sequence")
+    if not isinstance(registry_state, dict):
+        raise TypeError("concept registry state must be a mapping")
+    if any(not isinstance(item, dict) for item in snapshots):
+        raise TypeError("concept snapshots must be mappings")
+    if any(not isinstance(item, dict) for item in manual_decisions):
+        raise TypeError("manual alias decisions must be mappings")
+    actual_date = _date(trade_date) if isinstance(trade_date, str) else ""
     if not actual_date:
         raise ValueError("concept alias trade date must be YYYYMMDD")
     parsed = tuple(sorted((_parse_snapshot(item, actual_date) for item in snapshots), key=_key))
@@ -93,8 +108,16 @@ def derive_concept_alias_asset(
     decisions = tuple(_parse_decision(item) for item in manual_decisions)
     next_id, signature_to_id = _parse_registry(registry_state)
 
-    manual_groups = _manual_groups(parsed, decisions)
-    automatic_groups, candidates = _automatic_groups(parsed, manual_groups)
+    manual_groups, rejected_pairs = _manual_groups(parsed, decisions)
+    for group in manual_groups:
+        signature = _signature(group)
+        existing_id = signature_to_id.get(signature)
+        if existing_id and existing_id != group.concept_id:
+            raise ValueError("manual concept ID conflicts with the registry")
+        if any(concept_id == group.concept_id and old_signature != signature for old_signature, concept_id in signature_to_id.items()):
+            raise ValueError("manual concept ID is already assigned to another registry signature")
+        signature_to_id[signature] = group.concept_id
+    automatic_groups, candidates = _automatic_groups(parsed, manual_groups, rejected_pairs)
     groups, next_id, signature_to_id = _assign_ids(
         [*manual_groups, *automatic_groups], next_id, signature_to_id
     )
@@ -116,7 +139,7 @@ def derive_concept_alias_asset(
             for group in groups
         ],
         "candidates": candidates,
-        "registry_state": {"next_id": next_id, "signature_to_id": signature_to_id},
+        "registry_state": {"next_id": next_id, "signature_to_id": dict(sorted(signature_to_id.items()))},
     }
 
 
@@ -124,15 +147,23 @@ def _parse_snapshot(item: dict[str, Any], trade_date: str) -> _Snapshot:
     required = ("provider", "board_type", "board_code", "board_name", "member_stock_codes")
     if any(not isinstance(item.get(key), str) for key in required[:-1]):
         raise ValueError("concept snapshot identity and name must be strings")
-    if not isinstance(item.get("member_stock_codes"), (list, tuple, set, frozenset)):
+    raw_member_codes = item.get("member_stock_codes")
+    if not isinstance(raw_member_codes, (list, tuple, set, frozenset)):
         raise TypeError("concept snapshot members must be a sequence")
+    if any(not isinstance(code, str) for code in raw_member_codes):
+        raise TypeError("concept snapshot member codes must be strings")
     provider = item["provider"].strip()
     board_type = item["board_type"].strip()
     board_code = item["board_code"].strip()
     board_name = item["board_name"].strip()
     if not provider or not board_type or not board_code or not board_name:
         raise ValueError("concept snapshot identity and name must be non-empty")
-    category = _text(item.get("category")) or "concept"
+    if any("|" in value or _has_record_separator(value) for value in (provider, board_type, board_code)):
+        raise ValueError("concept snapshot identity contains a registry separator")
+    raw_category = item.get("category", "concept")
+    if not isinstance(raw_category, str):
+        raise TypeError("concept snapshot category must be a string")
+    category = raw_category.strip()
     if category != "concept":
         raise ValueError("concept alias input contains a non-concept catalog row")
     supplied_date = item.get("trade_date", trade_date)
@@ -141,18 +172,20 @@ def _parse_snapshot(item: dict[str, Any], trade_date: str) -> _Snapshot:
     member_markets = item.get("member_markets", {})
     if not isinstance(member_markets, dict):
         raise TypeError("concept snapshot member markets must be a mapping")
-    member_codes = frozenset(
-        _ordinary_a_code(code, _text(member_markets.get(code, "")))
-        for code in item["member_stock_codes"]
-    )
-    member_codes = frozenset(code for code in member_codes if code)
-    start_date = _optional_date(_text(item.get("start_date")))
-    end_date = _optional_date(_text(item.get("end_date")))
+    if any(not isinstance(code, str) or not isinstance(market, str) for code, market in member_markets.items()):
+        raise TypeError("concept snapshot member markets must map string codes to string venues")
+    if any(code not in raw_member_codes for code in member_markets):
+        raise ValueError("concept snapshot member venue has no matching member code")
+    scoped_codes = [_ordinary_a_code(code, member_markets.get(code, "")) for code in raw_member_codes]
+    member_codes = frozenset(code for code in scoped_codes if code)
+    start_date = _optional_date(_optional_text(item, "start_date"))
+    end_date = _optional_date(_optional_text(item, "end_date"))
+    url_id = _optional_text(item, "url_id")
     return _Snapshot(
         provider=provider,
         board_type=board_type,
         board_code=board_code,
-        url_id=_text(item.get("url_id")),
+        url_id=url_id,
         board_name=board_name,
         category=category,
         member_stock_codes=member_codes,
@@ -166,7 +199,21 @@ def _parse_decision(item: dict[str, Any]) -> dict[str, str]:
     fields = ("provider", "board_type", "board_code", "concept_id", "canonical_name", "decision")
     if any(not isinstance(item.get(field), str) for field in fields):
         raise ValueError("manual alias decision is malformed")
-    return {field: item[field].strip() for field in fields}
+    decision = {field: item[field].strip() for field in fields}
+    if any(not decision[field] for field in ("provider", "board_type", "board_code")):
+        raise ValueError("manual alias decision identity must be non-empty")
+    if any("|" in decision[field] or _has_record_separator(decision[field]) for field in ("provider", "board_type", "board_code")):
+        raise ValueError("manual alias decision identity contains a registry separator")
+    if decision["decision"] not in {"confirmed", "rejected"}:
+        raise ValueError("manual alias decision must be confirmed or rejected")
+    if decision["decision"] == "confirmed":
+        if not _CONCEPT_ID.fullmatch(decision["concept_id"]):
+            raise ValueError("manual confirmed decision requires a valid concept ID")
+        if not decision["canonical_name"]:
+            raise ValueError("manual confirmed decision requires a canonical name")
+    elif decision["concept_id"] or decision["canonical_name"]:
+        raise ValueError("manual rejected decision must not assign a concept ID or canonical name")
+    return decision
 
 
 def _parse_registry(state: dict[str, Any]) -> tuple[int, dict[str, str]]:
@@ -181,29 +228,48 @@ def _parse_registry(state: dict[str, Any]) -> tuple[int, dict[str, str]]:
         for signature, concept_id in raw_map.items()
     ):
         raise ValueError("concept registry signature map is malformed")
+    if any(not _valid_signature(signature) for signature in raw_map):
+        raise ValueError("concept registry contains a malformed signature")
     if len(set(raw_map.values())) != len(raw_map):
         raise ValueError("concept registry contains conflicting IDs")
     minimum = max((_id_number(value) for value in raw_map.values()), default=0) + 1
     return max(raw_next, minimum), dict(raw_map)
 
 
-def _manual_groups(snapshots: tuple[_Snapshot, ...], decisions: tuple[dict[str, str], ...]) -> list[_Group]:
+def _manual_groups(
+    snapshots: tuple[_Snapshot, ...], decisions: tuple[dict[str, str], ...]
+) -> tuple[list[_Group], set[tuple[tuple[str, str, str], tuple[str, str, str]]]]:
     by_key = {_key(item): item for item in snapshots}
+    decisions_by_key: dict[tuple[str, str, str], dict[str, str]] = {}
     grouped: dict[str, list[_Snapshot]] = {}
     names: dict[str, str] = {}
-    for decision in decisions:
-        if decision["decision"] != "confirmed":
-            continue
-        snapshot = by_key.get((decision["provider"], decision["board_type"], decision["board_code"]))
+    rejected: set[tuple[tuple[str, str, str], tuple[str, str, str]]] = set()
+    for decision in sorted(
+        decisions,
+        key=lambda item: (item["provider"], item["board_type"], item["board_code"]),
+    ):
+        key = (decision["provider"], decision["board_type"], decision["board_code"])
+        snapshot = by_key.get(key)
         if snapshot is None:
+            raise ValueError("manual alias decision references an unknown or out-of-scope snapshot")
+        if key in decisions_by_key:
+            raise ValueError("duplicate or conflicting manual alias decision")
+        decisions_by_key[key] = decision
+        if decision["decision"] == "rejected":
+            rejected.update(tuple(sorted((key, other_key))) for other_key in by_key if other_key != key)
             continue
-        grouped.setdefault(decision["concept_id"], []).append(snapshot)
-        names[decision["concept_id"]] = decision["canonical_name"]
-    return [_group(concept_id, names.get(concept_id, ""), members) for concept_id, members in grouped.items()]
+        concept_id = decision["concept_id"]
+        if concept_id in names and names[concept_id] != decision["canonical_name"]:
+            raise ValueError("manual concept ID has conflicting canonical names")
+        grouped.setdefault(concept_id, []).append(snapshot)
+        names[concept_id] = decision["canonical_name"]
+    return [_group(concept_id, names[concept_id], members) for concept_id, members in grouped.items()], rejected
 
 
 def _automatic_groups(
-    snapshots: tuple[_Snapshot, ...], manual_groups: list[_Group]
+    snapshots: tuple[_Snapshot, ...],
+    manual_groups: list[_Group],
+    rejected_pairs: set[tuple[tuple[str, str, str], tuple[str, str, str]]],
 ) -> tuple[list[_Group], list[dict[str, Any]]]:
     assigned = {
         (member["provider"], member["provider_concept_type"], member["provider_concept_code"])
@@ -228,7 +294,18 @@ def _automatic_groups(
                 confidence = _HIGH_CONFIDENCE
             pair = tuple(sorted((_key(left), _key(right))))
             manual = pair in _MANUAL_CONFIRMED_PAIRS
-            status = "confirmed" if confidence >= _HIGH_CONFIDENCE or manual or direct else "review" if confidence >= _REVIEW_CONFIDENCE else "ignored"
+            rejected = pair in rejected_pairs
+            status = "rejected" if rejected else "confirmed" if confidence >= _HIGH_CONFIDENCE or manual or direct else "review" if confidence >= _REVIEW_CONFIDENCE else "ignored"
+            if status == "confirmed":
+                left_component = union.component(left_index)
+                right_component = union.component(right_index)
+                crosses_rejection = any(
+                    tuple(sorted((_key(snapshots[left_member]), _key(snapshots[right_member])))) in rejected_pairs
+                    for left_member in left_component
+                    for right_member in right_component
+                )
+                if crosses_rejection:
+                    status = "review"
             if status != "ignored":
                 candidates.append(
                     {
@@ -356,10 +433,10 @@ def _normalize_name(value: str) -> str:
 
 def _ordinary_a_code(value: Any, supplied_market: str = "") -> str:
     if not isinstance(value, str):
-        return ""
+        raise TypeError("concept member code must be a string")
     code = value.strip()
     if not re.fullmatch(r"[0-9]{1,6}", code):
-        return ""
+        raise ValueError("concept member code is malformed")
     code = code.zfill(6)
     market = a_stock_market_for_code(code)
     if market is None:
@@ -368,7 +445,7 @@ def _ordinary_a_code(value: Any, supplied_market: str = "") -> str:
     venues = {"SH": "SHSE", "SHSE": "SHSE", "SSE": "SHSE", "SZ": "SZSE", "SZSE": "SZSE", "XSHE": "SZSE", "XSHG": "SHSE"}
     venue = venues.get(supplied_market, "")
     if supplied_market and not venue:
-        return ""
+        raise ValueError("concept member venue is invalid")
     if venue and venue != market:
         return ""
     return code
@@ -398,8 +475,17 @@ def _name_start(value: str) -> str:
 
 
 def _date(value: str) -> str:
-    text = value.strip().replace("-", "")
-    return text if re.fullmatch(r"[0-9]{8}", text) else ""
+    text = value.strip()
+    if re.fullmatch(r"[0-9]{8}", text):
+        iso_text = f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+    elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+        iso_text = text
+    else:
+        return ""
+    try:
+        return date.fromisoformat(iso_text).strftime("%Y%m%d")
+    except ValueError:
+        return ""
 
 
 def _optional_date(value: str) -> str:
@@ -417,6 +503,30 @@ def _id_number(value: str) -> int:
 
 def _key(item: _Snapshot) -> tuple[str, str, str]:
     return item.provider, item.board_type, item.board_code
+
+
+def _valid_signature(value: str) -> bool:
+    if any(char in value for char in "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+        return False
+    parts = value.split("\n")
+    if not parts:
+        return False
+    for part in parts:
+        fields = part.split("|")
+        if len(fields) != 3 or any(not field or field.strip() != field for field in fields):
+            return False
+    return len(parts) == len(set(parts))
+
+
+def _has_record_separator(value: str) -> bool:
+    return any(char in value for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+
+
+def _optional_text(item: dict[str, Any], key: str) -> str:
+    value = item.get(key, "")
+    if not isinstance(value, str):
+        raise TypeError(f"concept snapshot {key} must be a string")
+    return value.strip()
 
 
 def _text(value: Any) -> str:

@@ -98,15 +98,15 @@ def test_manual_confirmed_alias_groups_snapshots_and_keeps_canonical_name() -> N
     assert result["groups"][0]["canonical_name"] == "AI Industry"
 
 
-def test_filters_out_non_shsz_and_invalid_venue_members() -> None:
+def test_filters_out_non_shsz_members_and_rejects_invalid_venue() -> None:
     result = run(
         [
             snapshot(
                 "akshare",
                 "BK0001",
                 "SHSZ Scope",
-                ["000001", "600000", "430001", "900901", "688001", "000002", "000003"],
-                member_markets={"000001": "SZSE", "600000": "SHSE", "000002": "SHSE", "000003": "TEST"},
+                ["000001", "600000", "430001", "900901", "688001", "000002"],
+                member_markets={"000001": "SZSE", "600000": "SHSE", "000002": "SHSE"},
             )
         ]
     )
@@ -114,6 +114,10 @@ def test_filters_out_non_shsz_and_invalid_venue_members() -> None:
     assert len(members) == 1
     assert members[0]["provider_concept_code"] == "BK0001"
     assert result["groups"][0]["start_date"] == "20000101"
+    with pytest.raises(ValueError, match="venue"):
+        run([snapshot("akshare", "BK0002", "Bad Venue", ["000003"], member_markets={"000003": "TEST"})])
+    with pytest.raises(ValueError, match="malformed"):
+        run([snapshot("akshare", "BK0003", "Bad Code", ["ABC"] )])
 
 
 def test_rejects_bad_dates_duplicate_snapshots_and_bad_registry() -> None:
@@ -124,6 +128,12 @@ def test_rejects_bad_dates_duplicate_snapshots_and_bad_registry() -> None:
         run([duplicate, duplicate])
     with pytest.raises(ValueError, match="registry"):
         run([], {"next_id": True, "signature_to_id": {}})
+    with pytest.raises(ValueError, match="trade date"):
+        run([snapshot("akshare", "BK0002", "Impossible", [], trade_date="2026-02-30")])
+    with pytest.raises(TypeError, match="snapshots"):
+        derive_concept_alias_asset("20261230", None, [], {"next_id": 1, "signature_to_id": {}})
+    with pytest.raises(ValueError, match="signature"):
+        run([], {"next_id": 1, "signature_to_id": {"malformed": "C1"}})
 
 
 def test_empty_input_is_pure_and_deterministic() -> None:
@@ -137,4 +147,119 @@ def test_rejects_malformed_snapshot_range_and_conflicting_registry_ids() -> None
     with pytest.raises(ValueError, match="snapshot dates"):
         run([snapshot("akshare", "BK0001", "Concept", ["000001"], start_date="not-a-date")])
     with pytest.raises(ValueError, match="conflicting IDs"):
-        run([], {"next_id": 3, "signature_to_id": {"x": "C1", "y": "C1"}})
+        run([], {"next_id": 3, "signature_to_id": {"akshare|em|BK0001": "C1", "tushare|em|BK0002": "C1"}})
+
+
+def test_manual_decisions_are_validated_and_rejections_override_auto_match() -> None:
+    rows = [
+        snapshot("akshare", "BK0001", "Alpha", ["000001", "600000"]),
+        snapshot("tushare", "BK0002", "Alpha", ["000001", "600000"]),
+    ]
+    rejection = {
+        "provider": "akshare",
+        "board_type": "em",
+        "board_code": "BK0001",
+        "concept_id": "",
+        "canonical_name": "",
+        "decision": "rejected",
+    }
+    result = derive_concept_alias_asset("20261230", rows, [rejection], {"next_id": 1, "signature_to_id": {}})
+    assert len(result["groups"]) == 2
+    assert result["candidates"][0]["status"] == "rejected"
+    with pytest.raises(ValueError, match="concept ID"):
+        derive_concept_alias_asset(
+            "20261230",
+            rows,
+            [{**rejection, "decision": "confirmed", "concept_id": "bad", "canonical_name": "Alpha"}],
+            {"next_id": 1, "signature_to_id": {}},
+        )
+    with pytest.raises(ValueError, match="duplicate"):
+        derive_concept_alias_asset("20261230", rows, [rejection, rejection], {"next_id": 1, "signature_to_id": {}})
+    with pytest.raises(ValueError, match="must not assign"):
+        derive_concept_alias_asset(
+            "20261230",
+            rows,
+            [{**rejection, "concept_id": "C8"}],
+            {"next_id": 1, "signature_to_id": {}},
+        )
+    with pytest.raises(TypeError, match="member codes"):
+        run([snapshot("akshare", "BK0003", "Malformed", ["000001", 1])])
+    with pytest.raises(ValueError, match="registry separator"):
+        run([snapshot("akshare", "BK|0004", "Malformed identity", ["000001"])])
+    with pytest.raises(ValueError, match="registry separator"):
+        run([snapshot("akshare", "BK\v0004", "Malformed identity", ["000001"])])
+
+
+def test_manual_group_order_does_not_change_derived_ids() -> None:
+    rows = [
+        snapshot("akshare", "BK0001", "Alpha", ["000001"]),
+        snapshot("akshare", "BK0002", "Beta", ["600000"]),
+    ]
+    decisions = [
+        {"provider": "akshare", "board_type": "em", "board_code": "BK0001", "concept_id": "C8", "canonical_name": "Alpha", "decision": "confirmed"},
+        {"provider": "akshare", "board_type": "em", "board_code": "BK0002", "concept_id": "C9", "canonical_name": "Beta", "decision": "confirmed"},
+    ]
+    state = {"next_id": 10, "signature_to_id": {}}
+    first = derive_concept_alias_asset("20261230", rows, decisions, state)
+    second = derive_concept_alias_asset("20261230", rows, list(reversed(decisions)), state)
+    assert first == second
+
+
+def test_manual_ids_are_reserved_before_automatic_allocation() -> None:
+    rows = [
+        snapshot("akshare", "BK0001", "Manual", ["000001"]),
+        snapshot("akshare", "BK0002", "Automatic", ["600000"]),
+    ]
+    result = derive_concept_alias_asset(
+        "20261230",
+        rows,
+        [
+            {
+                "provider": "akshare",
+                "board_type": "em",
+                "board_code": "BK0001",
+                "concept_id": "C1",
+                "canonical_name": "Manual",
+                "decision": "confirmed",
+            }
+        ],
+        {"next_id": 1, "signature_to_id": {}},
+    )
+    ids = {group["canonical_name"]: group["concept_id"] for group in result["groups"]}
+    assert ids == {"Automatic": "C2", "Manual": "C1"}
+
+
+def test_manual_rejection_blocks_transitive_auto_grouping() -> None:
+    rows = [
+        snapshot("akshare", "BK0001", "Alpha", ["000001", "600000"]),
+        snapshot("crawler_provider", "BK0002", "Alpha", ["000001", "600000"]),
+        snapshot("tushare", "BK0003", "Alpha", ["000001", "600000"]),
+    ]
+    result = derive_concept_alias_asset(
+        "20261230",
+        rows,
+        [
+            {
+                "provider": "akshare",
+                "board_type": "em",
+                "board_code": "BK0001",
+                "concept_id": "",
+                "canonical_name": "",
+                "decision": "rejected",
+            }
+        ],
+        {"next_id": 1, "signature_to_id": {}},
+    )
+    assert len(result["groups"]) == 2
+    assert any(item["status"] == "rejected" for item in result["candidates"])
+    assert any(item["status"] == "confirmed" for item in result["candidates"])
+
+
+def test_manual_decision_identity_rejects_registry_separators() -> None:
+    with pytest.raises(ValueError, match="registry separator"):
+        derive_concept_alias_asset(
+            "20261230",
+            [],
+            [{"provider": "bad\nprovider", "board_type": "em", "board_code": "BK0001", "concept_id": "", "canonical_name": "", "decision": "rejected"}],
+            {"next_id": 1, "signature_to_id": {}},
+        )
