@@ -121,7 +121,6 @@
     },
     {
       "capability_id": "indexes.members.audit_capture",
-      "default_priority": null,
       "support_level": "native",
       "handler_name": "capture_index_members_audit",
       "mergeable": false,

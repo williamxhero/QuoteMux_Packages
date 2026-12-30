@@ -74,7 +74,7 @@ def test_manifest_declares_explicit_historical_capture_handler() -> None:
     )
 
     assert capability["handler_name"] == "capture_index_members_audit"
-    assert capability["default_priority"] is None
+    assert "default_priority" not in capability
     assert manifest["handler_targets"][capability["handler_name"]] == (
         "quotemux_packages.tushare.source:capture_index_members_audit"
     )
