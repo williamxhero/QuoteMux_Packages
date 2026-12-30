@@ -40,6 +40,31 @@ def test_manifest_declares_pure_derived_alias_capability() -> None:
     )
 
 
+def test_input_receipt_is_deterministic_and_binds_complete_inputs() -> None:
+    from quotemux_packages.derived_core.concept_aliases import _input_receipt
+
+    source = snapshot("alpha", "A1", "新能源", ["600000", "000001"])
+    registry = {"next_id": 2, "signature_to_id": {"alpha|em|A1": "C1"}}
+    first = _input_receipt("20261230", [source], [], registry)
+    reordered = _input_receipt(
+        "20261230",
+        [dict(reversed(tuple(source.items())))],
+        [],
+        {"signature_to_id": {"alpha|em|A1": "C1"}, "next_id": 2},
+    )
+    assert first == reordered
+    assert first["snapshot_count"] == 1
+    assert first["sha256"] != _input_receipt(
+        "20261230", [{**source, "board_name": "新能源2"}], [], registry
+    )["sha256"]
+    assert first["sha256"] != _input_receipt(
+        "20261229", [source], [], registry
+    )["sha256"]
+    empty = _input_receipt("20261230", [], [], registry)
+    assert empty["snapshot_count"] == 0
+    assert len(empty["sha256"]) == 64
+
+
 def test_matching_snapshots_derive_deterministic_alias_and_review_candidate() -> None:
     rows = [
         snapshot("akshare", "BK0001", "Alpha Concept", ["000001", "600000"]),
@@ -138,9 +163,15 @@ def test_rejects_bad_dates_duplicate_snapshots_and_bad_registry() -> None:
 
 def test_empty_input_is_pure_and_deterministic() -> None:
     expected = {"groups": [], "candidates": [], "registry_state": {"next_id": 1, "signature_to_id": {}}}
-    assert run([]) == expected
-    assert run([]) == expected
-    assert run([snapshot("akshare", "BK0001", "Empty", ["430001", "900901"])]) == expected
+    first = run([])
+    second = run([])
+    assert {key: first[key] for key in expected} == expected
+    assert first == second
+    assert first["input_receipt"]["snapshot_count"] == 0
+    assert len(first["input_receipt"]["sha256"]) == 64
+    no_shsz = run([snapshot("akshare", "BK0001", "Empty", ["430001", "900901"])])
+    assert {key: no_shsz[key] for key in expected} == expected
+    assert no_shsz["input_receipt"]["snapshot_count"] == 1
 
 
 def test_rejects_malformed_snapshot_range_and_conflicting_registry_ids() -> None:
