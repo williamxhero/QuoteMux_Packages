@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 import hashlib
 import math
@@ -893,6 +894,14 @@ def _snapshot_completed_codes(frame: pd.DataFrame, target_codes: list[str] | set
     return completed
 
 
+def _snapshot_with_markers(frame: pd.DataFrame, markers: pd.DataFrame) -> pd.DataFrame:
+    # Missing marker values would promote integer lots to floats. Store the
+    # validated decimal spelling consistently for old and fresh checkpoint rows.
+    if "vol" in frame.columns:
+        frame = frame.assign(vol=frame["vol"].astype("string"))
+    return pd.concat([frame, markers], ignore_index=True)
+
+
 def _merge_snapshot_checkpoint(existing: pd.DataFrame, incoming: pd.DataFrame, target_codes: list[str] | set[str], trade_date: str) -> pd.DataFrame:
     pieces = [frame for frame in (existing, incoming) if not frame.empty]
     if not pieces:
@@ -1688,6 +1697,37 @@ def _snapshot_number(value: object, field_name: str, code: str) -> float:
     return number
 
 
+def _snapshot_shares(value: object, code: str) -> int:
+    error = f"Tushare daily snapshot has invalid vol for {code}"
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+        raise RuntimeError(error)
+    try:
+        text = str(value)
+        if "_" in text:
+            raise RuntimeError(error)
+        lots = Decimal(text)
+    except (InvalidOperation, ValueError) as exc:
+        raise RuntimeError(error) from exc
+    if not lots.is_finite() or lots < 0:
+        raise RuntimeError(error)
+    if lots.is_zero():
+        return 0
+    # One share is 0.01 lots. The bigint share limit is below 1e17 lots.
+    if not -2 <= lots.adjusted() <= 16:
+        raise RuntimeError(error)
+    # Shift the decimal point without applying the ambient precision or
+    # rounding a fractional share into an integer.
+    sign, digits, exponent = lots.as_tuple()
+    shares = Decimal((sign, digits, exponent + 2))
+    if shares != shares.to_integral_value() or shares > 2**63 - 1:
+        raise RuntimeError(error)
+    count = int(shares)
+    # StockQuoteItem stores volume as a float, even for integer input.
+    if float(count) != count:
+        raise RuntimeError(error)
+    return count
+
+
 def _stock_daily_snapshot_items_from_frame(frame: pd.DataFrame, trade_date: str) -> list[StockQuoteItem]:
     if frame is None:
         return []
@@ -1730,11 +1770,10 @@ def _stock_daily_snapshot_items_from_frame(frame: pd.DataFrame, trade_date: str)
                 "pre_close",
                 "change",
                 "pct_chg",
-                "vol",
                 "amount",
             )
         }
-        if any(numbers[field_name] < 0 for field_name in ("open", "high", "low", "close", "pre_close", "vol", "amount")):
+        if any(numbers[field_name] < 0 for field_name in ("open", "high", "low", "close", "pre_close", "amount")):
             raise RuntimeError(f"Tushare daily snapshot has negative price or trade value for {code}")
         if numbers["low"] > numbers["high"]:
             raise RuntimeError(f"Tushare daily snapshot has low > high for {code}")
@@ -1752,7 +1791,7 @@ def _stock_daily_snapshot_items_from_frame(frame: pd.DataFrame, trade_date: str)
             change=numbers["change"],
             pct_chg=numbers["pct_chg"],
             # Tushare daily reports vol in lots and amount in thousand yuan.
-            volume=numbers["vol"] * 100,
+            volume=_snapshot_shares(row.get("vol"), code),
             amount=numbers["amount"] * 1000,
             adjust="none",
             # daily has neither suspension nor ST flags/names; never infer them.
@@ -1917,7 +1956,7 @@ def get_stock_daily_snapshot_full(trade_date: str, codes: list[str] | None = Non
             {"ts_code": f"{code}.{_ordinary_a_share_identity(code)[1]}", "trade_date": actual_trade_date.replace("-", ""), "_snapshot_complete": True}
             for code in sorted(cached_by_code)
         ])
-        cached_frame = pd.concat([cached_frame, cached_markers], ignore_index=True)
+        cached_frame = _snapshot_with_markers(cached_frame, cached_markers)
     if completed_codes >= target_codes:
         return [cached_by_code[code] for code in sorted(cached_by_code)]
     # The pre-v3 cache is a read-only mixed-market full snapshot.  It is useful
@@ -1942,7 +1981,7 @@ def get_stock_daily_snapshot_full(trade_date: str, codes: list[str] | None = Non
             "trade_date": actual_trade_date.replace("-", ""),
             "_snapshot_complete": True,
         }])
-        checkpoint = pd.concat([fetched_df, marker], ignore_index=True)
+        checkpoint = _snapshot_with_markers(fetched_df, marker)
         cached_frame = _merge_snapshot_checkpoint(cached_frame, checkpoint, target_codes, actual_trade_date)
         write_cache_frame(cache_path, cached_frame)
     items = [items_by_code[code] for code in sorted(items_by_code)]
