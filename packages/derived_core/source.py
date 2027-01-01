@@ -996,7 +996,7 @@ def _board_quote_query_start_date(start_date: str) -> str:
 
 def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_date: str) -> pd.DataFrame:
     from quotemux.infra.db.client import query_dataframe
-    from .concept_reports import _POSITIVE_SHARE_VOLUME_SQL
+    from .concept_reports import _validated_turnover_sql
 
     if concept_ids == [] or start_date == "" or end_date == "":
         return pd.DataFrame()
@@ -1033,7 +1033,7 @@ def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_
                 stock_rows.code,
                 stock_rows.close,
                 stock_rows.volume,
-                stock_rows.amount,
+                {_validated_turnover_sql("stock_rows")} as amount,
                 stock_rows.pct_chg,
                 lag(stock_rows.close) over (
                     partition by member_rows.concept_id, stock_rows.market, stock_rows.code
@@ -1054,14 +1054,14 @@ def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_
             select
                 concept_id,
                 trade_date,
-                sum(volume) as volume,
+                sum(volume) filter (where amount is not null) as volume,
                 sum(amount) as amount,
                 sum(pct_chg * amount) filter (where pct_chg is not null)
                     / nullif(sum(amount) filter (where pct_chg is not null), 0) as pct_chg,
                 count(*) filter (where pre_close is not null) as stock_count
             from daily_rows
             group by concept_id, trade_date
-            having bool_and({_POSITIVE_SHARE_VOLUME_SQL})
+            having bool_and(amount is not null)
         )
         select
             aggregate_rows.concept_id as board_code,
@@ -1081,7 +1081,7 @@ def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_
 
 def _canonical_concept_quote_snapshot_frame(concept_ids: list[str], trade_date: str) -> pd.DataFrame:
     from quotemux.infra.db.client import query_dataframe
-    from .concept_reports import _POSITIVE_SHARE_VOLUME_SQL
+    from .concept_reports import _validated_turnover_sql
 
     if concept_ids == [] or trade_date == "":
         return pd.DataFrame()
@@ -1123,7 +1123,7 @@ def _canonical_concept_quote_snapshot_frame(concept_ids: list[str], trade_date: 
                 stock_rows.trade_date,
                 stock_rows.close,
                 stock_rows.volume,
-                stock_rows.amount,
+                {_validated_turnover_sql("stock_rows")} as amount,
                 stock_rows.pct_chg,
                 previous_rows.close as pre_close
             from member_rows
@@ -1145,14 +1145,14 @@ def _canonical_concept_quote_snapshot_frame(concept_ids: list[str], trade_date: 
             select
                 concept_id,
                 trade_date,
-                sum(volume) as volume,
+                sum(volume) filter (where amount is not null) as volume,
                 sum(amount) as amount,
                 sum(pct_chg * amount) filter (where pct_chg is not null)
                     / nullif(sum(amount) filter (where pct_chg is not null), 0) as pct_chg,
                 count(*) filter (where pre_close is not null) as stock_count
             from daily_rows
             group by concept_id, trade_date
-            having bool_and({_POSITIVE_SHARE_VOLUME_SQL})
+            having bool_and(amount is not null)
         )
         select
             aggregate_rows.concept_id as board_code,
