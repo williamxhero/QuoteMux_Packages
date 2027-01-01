@@ -422,6 +422,30 @@ def _json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return output
 
 
+def _verify_szse_status_tabs(reports: list[dict], selected: dict, status: str, pagination: Pagination) -> None:
+    # SZSE returns both status tabs. The unrequested one is a zero-row
+    # placeholder, even when the requested report has subsequent pages.
+    if len(reports) != 2:
+        raise ExchangeCaptureError("schema_error", "SZSE status response must contain both tabs")
+    for report in reports:
+        current = status if report is selected else ("D" if status == "P" else "P")
+        tab, name, other_date = ("tab1", "暂停上市", "zzrq") if current == "P" else ("tab2", "终止上市", "ztrq")
+        metadata = report.get("metadata")
+        if (not isinstance(metadata, dict) or metadata.get("catalogid") != "1793_ssgs"
+                or metadata.get("tabkey") != tab or metadata.get("name") != name
+                or not isinstance(metadata.get("cols"), dict) or not _SZSE_FIELDS[current] <= metadata["cols"].keys()
+                or other_date in metadata["cols"]
+                or "error" not in report or report["error"] is not None):
+            raise ExchangeCaptureError("schema_error", "SZSE status tab identity, schema or success mismatch")
+        if report is not selected:
+            sibling = _pagination(metadata, ("pageno", "pagesize", "pagecount", "recordcount"))
+            if (report.get("data") != [] or sibling.total != 0
+                    or (sibling.page_no, sibling.page_size) != (pagination.page_no, pagination.page_size)):
+                raise ExchangeCaptureError("coherence_error", "SZSE unrequested status tab is not an empty placeholder")
+    if pagination.total == 0 and pagination.page_no != 1:
+        raise ExchangeCaptureError("coherence_error", "an empty SZSE status report has no subsequent pages")
+
+
 def _parse_page(definition: _Partition, requested_page: int, body: bytes) -> _Page:
     try:
         payload = json.loads(body.decode("utf-8"), object_pairs_hook=_json_object,
@@ -460,6 +484,8 @@ def _parse_page(definition: _Partition, requested_page: int, body: bytes) -> _Pa
         if not isinstance(rows, list) or not isinstance(metadata.get("cols"), dict):
             raise ExchangeCaptureError("schema_error", "SZSE rows/declared columns are missing")
         pagination = _pagination(metadata, ("pageno", "pagesize", "pagecount", "recordcount"))
+        if definition.status in {"P", "D"}:
+            _verify_szse_status_tabs(payload, selected, definition.status, pagination)
         schema = metadata["cols"]
         required = _SZSE_FIELDS[definition.status]
     if pagination.page_no != requested_page:
