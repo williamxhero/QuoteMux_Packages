@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timedelta
+from math import isfinite
 
 import pandas as pd
 
@@ -44,34 +45,59 @@ class CurrentPeriodDataIncomplete(ValueError):
 
 def derive_current_stock_bar_30m(code: str, expected_interval_starts: list[str], minute_bars: list[dict[str, object]]) -> dict[str, object]:
     """Derive one mutable 30m Bar only from a complete elapsed 1m prefix."""
-    normalized_code = scoped_stock_code(code) if code.strip() else ""
-    if normalized_code == "" or expected_interval_starts == []:
-        raise CurrentPeriodDataIncomplete("current 30m Bar has no expected elapsed minutes")
-    by_start = {
-        str(item.get("interval_start", "")): item
-        for item in minute_bars
-        if _stock_identity(item.get("code", normalized_code), item.get("market"), item.get("stock_market"), item.get("exchange")) == normalized_code
-    }
-    missing = [start for start in expected_interval_starts if start not in by_start]
-    if missing:
-        raise CurrentPeriodDataIncomplete(f"current 30m Bar has unexplained elapsed minutes: {','.join(missing)}")
-    selected = [by_start[start] for start in expected_interval_starts]
+    if not isinstance(expected_interval_starts, list) or not 1 <= len(expected_interval_starts) <= 30:
+        raise CurrentPeriodDataIncomplete("expected a 1 to 30 minute prefix")
+    if not isinstance(minute_bars, list) or len(minute_bars) != len(expected_interval_starts):
+        raise CurrentPeriodDataIncomplete("current 30m Bar requires exactly one row per expected minute")
     try:
-        opens = [float(item["open"]) for item in selected]
-        highs = [float(item["high"]) for item in selected]
-        lows = [float(item["low"]) for item in selected]
-        closes = [float(item["close"]) for item in selected]
-        volumes = [int(float(item["volume"])) for item in selected]
-        amounts = [float(item["amount"]) for item in selected]
-    except (KeyError, TypeError, ValueError) as exc:
-        raise CurrentPeriodDataIncomplete("current 30m Bar has malformed elapsed 1m inputs") from exc
-    if any(volume < 0 for volume in volumes) or any(amount < 0 for amount in amounts):
-        raise CurrentPeriodDataIncomplete("current 30m Bar has invalid elapsed 1m inputs")
+        normalized_code = scoped_stock_code(code)
+        start = datetime.fromisoformat(expected_interval_starts[0])
+    except (TypeError, ValueError) as exc:
+        raise CurrentPeriodDataIncomplete("invalid stock or interval start") from exc
+    if (
+        start.utcoffset() != timedelta(hours=8) or start.second or start.microsecond
+        or start.hour * 60 + start.minute not in {570, 600, 630, 660, 780, 810, 840, 870}
+    ):
+        raise CurrentPeriodDataIncomplete("expected a Shanghai trading-session 30m boundary")
+    versions: list[str] = []
+    prices: list[tuple[float, float, float, float]] = []
+    volume = 0
+    amount = 0.0
+    for index, row in enumerate(minute_bars):
+        expected = (start + timedelta(minutes=index)).isoformat()
+        if (
+            not isinstance(row, dict) or expected_interval_starts[index] != expected
+            or row.get("interval_start") != expected or row.get("freq") != "1m"
+            or row.get("is_final") is not (index < len(minute_bars) - 1)
+            or _stock_identity(row.get("code"), row.get("market"), row.get("stock_market"), row.get("exchange")) != normalized_code
+        ):
+            raise CurrentPeriodDataIncomplete("invalid minute identity, order or finality")
+        version = row.get("observation_version")
+        if not isinstance(version, str) or not version.strip():
+            raise CurrentPeriodDataIncomplete("missing minute observation version")
+        versions.append(version)
+        try:
+            fields = [row[k] for k in ("open", "high", "low", "close", "volume", "amount")]
+            if any(type(value) not in (float, int) or not isfinite(value) for value in fields):
+                raise ValueError("non-finite or non-numeric value")
+            opening, high, low, close, shares, turnover = fields
+            if not (0 < low <= min(opening, close) <= max(opening, close) <= high):
+                raise ValueError("inconsistent minute price range")
+            if shares < 0 or shares != int(shares) or turnover < 0:
+                raise ValueError("invalid minute volume or turnover")
+            prices.append((opening, high, low, close))
+            volume += int(shares)
+            amount += turnover
+            if not isfinite(amount) or not isfinite(volume):
+                raise ValueError("aggregate overflow")
+        except (KeyError, OverflowError, ValueError) as exc:
+            raise CurrentPeriodDataIncomplete("malformed minute OHLCVA") from exc
     return {
-        "code": normalized_code,
-        "interval_start": expected_interval_starts[0],
-        "open": opens[0], "high": max(highs), "low": min(lows), "close": closes[-1],
-        "volume": sum(volumes), "amount": sum(amounts), "source_semantics": "derived",
+        "code": normalized_code, "interval_start": expected_interval_starts[0],
+        "open": prices[0][0], "high": max(p[1] for p in prices),
+        "low": min(p[2] for p in prices), "close": prices[-1][3],
+        "volume": volume, "amount": amount, "source_semantics": "derived",
+        "input_observation_versions": versions,
     }
 
 
@@ -970,7 +996,7 @@ def _board_quote_query_start_date(start_date: str) -> str:
 
 def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_date: str) -> pd.DataFrame:
     from quotemux.infra.db.client import query_dataframe
-    from .concept_reports import _POSITIVE_SHARE_VOLUME_SQL
+    from .concept_reports import _validated_turnover_sql
 
     if concept_ids == [] or start_date == "" or end_date == "":
         return pd.DataFrame()
@@ -1007,7 +1033,7 @@ def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_
                 stock_rows.code,
                 stock_rows.close,
                 stock_rows.volume,
-                stock_rows.amount,
+                {_validated_turnover_sql("stock_rows")} as amount,
                 stock_rows.pct_chg,
                 lag(stock_rows.close) over (
                     partition by member_rows.concept_id, stock_rows.market, stock_rows.code
@@ -1028,14 +1054,14 @@ def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_
             select
                 concept_id,
                 trade_date,
-                sum(volume) as volume,
+                sum(volume) filter (where amount is not null) as volume,
                 sum(amount) as amount,
                 sum(pct_chg * amount) filter (where pct_chg is not null)
                     / nullif(sum(amount) filter (where pct_chg is not null), 0) as pct_chg,
                 count(*) filter (where pre_close is not null) as stock_count
             from daily_rows
             group by concept_id, trade_date
-            having bool_and({_POSITIVE_SHARE_VOLUME_SQL})
+            having bool_and(amount is not null)
         )
         select
             aggregate_rows.concept_id as board_code,
@@ -1055,7 +1081,7 @@ def _canonical_concept_quote_frame(concept_ids: list[str], start_date: str, end_
 
 def _canonical_concept_quote_snapshot_frame(concept_ids: list[str], trade_date: str) -> pd.DataFrame:
     from quotemux.infra.db.client import query_dataframe
-    from .concept_reports import _POSITIVE_SHARE_VOLUME_SQL
+    from .concept_reports import _validated_turnover_sql
 
     if concept_ids == [] or trade_date == "":
         return pd.DataFrame()
@@ -1097,7 +1123,7 @@ def _canonical_concept_quote_snapshot_frame(concept_ids: list[str], trade_date: 
                 stock_rows.trade_date,
                 stock_rows.close,
                 stock_rows.volume,
-                stock_rows.amount,
+                {_validated_turnover_sql("stock_rows")} as amount,
                 stock_rows.pct_chg,
                 previous_rows.close as pre_close
             from member_rows
@@ -1119,14 +1145,14 @@ def _canonical_concept_quote_snapshot_frame(concept_ids: list[str], trade_date: 
             select
                 concept_id,
                 trade_date,
-                sum(volume) as volume,
+                sum(volume) filter (where amount is not null) as volume,
                 sum(amount) as amount,
                 sum(pct_chg * amount) filter (where pct_chg is not null)
                     / nullif(sum(amount) filter (where pct_chg is not null), 0) as pct_chg,
                 count(*) filter (where pre_close is not null) as stock_count
             from daily_rows
             group by concept_id, trade_date
-            having bool_and({_POSITIVE_SHARE_VOLUME_SQL})
+            having bool_and(amount is not null)
         )
         select
             aggregate_rows.concept_id as board_code,
@@ -1491,84 +1517,6 @@ def _amount_yuan_to_yi(value: float | None) -> float | None:
     return float(value) / 100000000.0
 
 
-def _selected_tushare_money_flow_instance():
-    """Return Tushare only when selected first by the active batch-flow policy."""
-    from quotemux.settings import QuoteMuxSettings
-
-    instances = QuoteMuxSettings().get_contract_source_instances(
-        "stocks.indicators.money_flow.batch",
-        ("tushare", "akshare"),
-    )
-    if not instances:
-        return None
-    selected = instances[0]
-    if selected.package_id != "tushare" or not selected.enabled:
-        return None
-    return selected
-
-
-def _tushare_daily_stock_money_flow(date_value: str, member_codes: set[str]) -> pd.DataFrame:
-    member_codes = {normalized for code in member_codes if (normalized := _stock_identity(code))}
-    if not member_codes:
-        return pd.DataFrame()
-
-    try:
-        source_instance = _selected_tushare_money_flow_instance()
-        if source_instance is None:
-            return pd.DataFrame()
-
-        request_date = date_value.replace("-", "")
-        from quotemux.infra.common import stock_code_to_ts
-        from quotemux.source_packages.instance_context import use_source_instance
-        from quotemux_packages.tushare.source import call_tushare_api, get_ts_pro
-
-        with use_source_instance(source_instance):
-            pro = get_ts_pro(instance_only=True)
-            if pro is None:
-                return pd.DataFrame()
-            frame = call_tushare_api("moneyflow", pro.moneyflow, trade_date=request_date)
-    except Exception:
-        return pd.DataFrame()
-    if frame is None or frame.empty:
-        return pd.DataFrame()
-    work = frame.copy()
-    if "ts_code" not in work.columns or "trade_date" not in work.columns:
-        return pd.DataFrame()
-    member_ts_codes = {stock_code_to_ts(code) for code in member_codes if stock_code_to_ts(code) != ""}
-    work = work[work["ts_code"].astype(str).isin(member_ts_codes)]
-    if work.empty:
-        return pd.DataFrame()
-    for column_name in ("buy_lg_amount", "buy_elg_amount", "sell_lg_amount", "sell_elg_amount", "net_mf_amount"):
-        if column_name not in work.columns:
-            work[column_name] = 0
-    result = pd.DataFrame(
-        [
-            {
-                "trade_date": date_value,
-                "main_inflow": _amount_wan_to_yuan(pd.to_numeric(work["buy_lg_amount"], errors="coerce").fillna(0).sum() + pd.to_numeric(work["buy_elg_amount"], errors="coerce").fillna(0).sum()),
-                "main_outflow": _amount_wan_to_yuan(pd.to_numeric(work["sell_lg_amount"], errors="coerce").fillna(0).sum() + pd.to_numeric(work["sell_elg_amount"], errors="coerce").fillna(0).sum()),
-                "net_inflow": _amount_wan_to_yuan(pd.to_numeric(work["net_mf_amount"], errors="coerce").fillna(0).sum()),
-            }
-        ]
-    )
-    return result
-
-
-def _aggregate_board_money_flow(normalized: str, scope: str, date_value: str, codes: list[str]) -> BoardMoneyFlowItem | None:
-    members = {normalized for code in codes if (normalized := _stock_identity(code))}
-    if not members:
-        return None
-    fast_frame = _tushare_daily_stock_money_flow(date_value, members)
-    if fast_frame.empty:
-        return None
-    inflow = _sum_optional_column(fast_frame, "main_inflow")
-    outflow = _sum_optional_column(fast_frame, "main_outflow")
-    net_inflow = _sum_optional_column(fast_frame, "net_inflow")
-    if inflow is None and outflow is None and net_inflow is None:
-        return None
-    return BoardMoneyFlowItem(board_code=normalized, trade_date=date_value, scope=scope, inflow=_amount_yuan_to_yi(inflow), outflow=_amount_yuan_to_yi(outflow), net_inflow=_amount_yuan_to_yi(net_inflow))
-
-
 def get_board_money_flow(board_code: str, trade_date: str, start_date: str, end_date: str, scope: str) -> list[BoardMoneyFlowItem]:
     from datetime import timedelta
 
@@ -1604,10 +1552,6 @@ def get_board_money_flow(board_code: str, trade_date: str, start_date: str, end_
         member_items = quote_mux.concepts.get_members(normalized, date_value)
         codes = list(dict.fromkeys(filter(None, map(_item_code, member_items))))
         if codes == []:
-            continue
-        fast_item = _aggregate_board_money_flow(normalized, scope, date_value, codes)
-        if fast_item is not None:
-            rows.append(fast_item)
             continue
         flow_items = quote_mux.stocks.get_money_flow_batch(",".join(codes), date_value, "main")
         members = set(codes)

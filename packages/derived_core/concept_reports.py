@@ -356,31 +356,109 @@ def _reviewed_quote_exits_sql(*, catalog_available: bool, actions_available: boo
     """
 
 
-# A stock volume is a count of individual shares. Use the exclusive bigint
-# bound so float8 values rounded up to 2**63 cannot pass. NULL must also
-# fail inside the legacy aggregate's bool_and.
-_POSITIVE_SHARE_VOLUME_SQL = """
-    volume is not null and volume > 0 and volume < 9223372036854775808
-    and volume = trunc(volume)
-"""
+# Preserve float8's round-trip decimal representation at the inclusive
+# CNY 0.50 edges. A direct cast to numeric rounds to 15 significant digits.
+# The CASE protects the bigint cast, and numeric products cannot overflow
+# even for a finite float8 high. Invalid members remain visible to coverage.
+def _validated_turnover_sql(stock: str) -> str:
+    def decimal_input(field: str) -> str:
+        value = f"{stock}.{field}"
+        return f"""
+            (case when current_setting('extra_float_digits')::int > 0
+                  then {value}::text::numeric
+                  else (
+                    with bits as (
+                        select ('x' || encode(float8send({value}), 'hex'))::bit(64)::bigint as raw
+                    ), parts as (
+                        select greatest(raw >> 52, 1) - 1075 as exponent,
+                               (raw & 4503599627370495) +
+                               case when raw >> 52 = 0 then 0 else 4503599627370496 end as significand
+                        from bits
+                    ), exact_value as materialized (
+                        select significand::numeric *
+                               case when exponent >= 0 then power(2::numeric, exponent::numeric)
+                                    else power(5::numeric, -exponent::numeric) *
+                                         ('1e' || exponent)::numeric end as exact
+                        from parts
+                    ), magnitude as (
+                        select exact,
+                               case when exact >= 1 then 1 - length(trunc(exact)::text)
+                                    else length(split_part(exact::text, '.', 2)) -
+                                         length(ltrim(split_part(exact::text, '.', 2), '0')) + 1 end as first_scale
+                        from exact_value
+                    ), candidates as (
+                        select exact, scale_digits, candidate
+                        from magnitude
+                        cross join lateral generate_series(first_scale, first_scale + 16) scales(scale_digits)
+                        cross join lateral (values
+                            (floor(exact * power(10::numeric, scale_digits)) /
+                                power(10::numeric, scale_digits)),
+                            (ceil(exact * power(10::numeric, scale_digits)) /
+                                power(10::numeric, scale_digits))
+                        ) rounded(candidate)
+                    )
+                    select candidate from candidates
+                    where candidate > 0 and candidate <= 1.7976931348623157e308
+                      and candidate::float8 = {value}
+                    order by scale_digits, abs(candidate - exact), candidate
+                    limit 1
+                  ) end)
+        """
 
+    # PostgreSQL's low-precision float8 text output can differ from its shortest
+    # round-trip decimal by at most 1e-14 relative. Guard both sides of the
+    # inclusive turnover interval and use exact reconstruction only near an edge.
+    return f"""
+        case when {stock}.amount > 0 and {stock}.amount < 'Infinity'::float8
+              and {stock}.volume > 0 and {stock}.volume < 9223372036854775808
+              and {stock}.volume = trunc({stock}.volume)
+              and {stock}.low > 0 and {stock}.low <= {stock}.high and {stock}.high < 'Infinity'::float8
+             then (
+                 with fast as materialized (
+                     select {stock}.amount::numeric as amount,
+                            {stock}.low::numeric as low,
+                            {stock}.high::numeric as high,
+                            {stock}.volume::bigint::numeric as volume
+                 ), bounds as materialized (
+                     select amount, low * volume - 0.50 as lower_bound,
+                            high * volume + 0.50 as upper_bound,
+                            (abs(amount) + (abs(low) + abs(high)) * volume) * 0.00000000000001 as guard
+                     from fast
+                 )
+                 select {stock}.amount
+                 from bounds
+                 where case
+                     when amount >= lower_bound + guard and amount <= upper_bound - guard then true
+                     when amount < lower_bound - guard or amount > upper_bound + guard then false
+                     else {decimal_input('amount')} between
+                              {decimal_input('low')} * {stock}.volume::bigint::numeric - 0.50
+                          and {decimal_input('high')} * {stock}.volume::bigint::numeric + 0.50
+                 end
+             )
+        end
+    """
 
 _QUOTE_INPUTS_SQL = f"""
-    select m.*, (m.is_open is true and d.code is not null) as observed,
-           case when d.close > 0 and d.close < 'Infinity'::float8 then d.close end as close,
-           case when d.amount > 0 and d.amount < 'Infinity'::float8 then d.amount end as amount,
-           case when d.amount > 0 then
-                    case when {_POSITIVE_SHARE_VOLUME_SQL} then d.volume end
-                when d.volume >= 0 and d.volume < 'Infinity'::float8 then d.volume
-           end as volume,
-           case when abs(d.pct_chg) < 'Infinity'::float8 then d.pct_chg end as pct_chg
-    {_TRADING_MEMBERS_SQL.format(members='member_days')}
-      and d.is_st is distinct from true
-      and not exists (
-          select from reviewed_quote_exits exit
-          where m.is_open is true
-            and (exit.market, exit.code, exit.trade_date) = (m.market, m.code, m.trade_date)
-      )
+    with validated as materialized (
+        select m.*, (m.is_open is true and d.code is not null) as observed,
+               case when d.close > 0 and d.close < 'Infinity'::float8 then d.close end as close,
+               {_validated_turnover_sql('d')} as valid_amount,
+               d.amount as raw_amount, d.volume as raw_volume,
+               case when abs(d.pct_chg) < 'Infinity'::float8 then d.pct_chg end as pct_chg
+        {_TRADING_MEMBERS_SQL.format(members='member_days')}
+          and d.is_st is distinct from true
+          and not exists (
+              select from reviewed_quote_exits exit
+              where m.is_open is true
+                and (exit.market, exit.code, exit.trade_date) = (m.market, m.code, m.trade_date)
+          )
+    )
+    select validated.*, valid_amount as amount,
+           case when raw_amount > 0 then
+                    case when valid_amount is not null then raw_volume end
+                when raw_volume >= 0 and raw_volume < 'Infinity'::float8 then raw_volume
+           end as volume
+    from validated
 """
 
 def _money_flow_inputs_sql(

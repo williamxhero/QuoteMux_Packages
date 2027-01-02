@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 import hashlib
 import math
@@ -13,7 +14,7 @@ import pandas as pd
 from quotemux.infra.cache.store import build_cache_path, filter_frame_by_date_range, filter_frame_by_datetime_range, latest_n_rows, merge_cache_frame, plan_missing_ranges, read_cache_frame, write_cache_frame
 from quotemux.infra.config import DATE_FORMAT
 from quotemux.infra.provider_config import get_provider_api_key, get_provider_config_value
-from quotemux.source_packages.instance_context import current_config_value, current_secret_value
+from quotemux.source_packages.instance_context import current_config_value, current_secret_value, current_source_instance
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES, intraday_quote_cache_needs_refresh
 from platform_models import AdjFactorItem, BoardCatalogItem, BoardCategoryItem, BoardMemberHistoryItem, BoardMemberItem, BoardMoneyFlowItem, BoardQuoteItem, BSECodeMappingItem, ExpressItem, ForecastItem, IndexCatalogItem, IndexMemberItem, IndexQuoteItem, MarketCapitalFlowItem, NameHistoryItem, ShareholderChangeItem, StockBasicInfo, StockFinancialStatementItem, StockMarginItem, StockMoneyFlowItem, StockQuoteItem, TechnicalFactorItem, TradingCalendarItem, TradingSessionItem
 from quotemux.infra.common import INTRADAY_RULES, aggregate_ohlc, add_quote_metrics, build_time_bounds, format_date_value, format_datetime_value, index_code_to_ts, normalize_index_code, normalize_stock_code, stock_code_to_ts
@@ -893,6 +894,14 @@ def _snapshot_completed_codes(frame: pd.DataFrame, target_codes: list[str] | set
     return completed
 
 
+def _snapshot_with_markers(frame: pd.DataFrame, markers: pd.DataFrame) -> pd.DataFrame:
+    # Missing marker values would promote integer lots to floats. Store the
+    # validated decimal spelling consistently for old and fresh checkpoint rows.
+    if "vol" in frame.columns:
+        frame = frame.assign(vol=frame["vol"].astype("string"))
+    return pd.concat([frame, markers], ignore_index=True)
+
+
 def _merge_snapshot_checkpoint(existing: pd.DataFrame, incoming: pd.DataFrame, target_codes: list[str] | set[str], trade_date: str) -> pd.DataFrame:
     pieces = [frame for frame in (existing, incoming) if not frame.empty]
     if not pieces:
@@ -1398,6 +1407,102 @@ def query_migration(payload: object):
     return query_index_members(request)
 
 
+def capture_index_members_audit(index_code: str, trade_date: str) -> dict[str, object]:
+    """Capture a complete dated member snapshot using this bound Tushare instance."""
+    from datetime import date
+
+    from platform_models.migration_contracts import IndexMembersAuditRequest
+    from platform_models.provider_contracts import canonical_json_sha256
+    from quotemux_packages.tushare.index_members_contract import (
+        AUDIT_CAPTURE_CAPABILITY_ID,
+        AUDIT_CAPTURE_DATA_VERSION,
+        AUDIT_CAPTURE_SOURCE_VERSION,
+        MAX_CAPTURE_PAGES,
+        IndexMembersAuditCapture,
+        query_index_members,
+    )
+    from quotemux_packages.tushare.migration_errors import TushareMigrationError
+
+    instance = current_source_instance()
+    if instance is None or instance.package_id != "tushare" or not instance.enabled:
+        raise TushareMigrationError(
+            "contract_error", "历史指数成分 capture 要求启用的 Tushare instance context"
+        )
+    if not isinstance(index_code, str) or len(index_code) != 6 or not index_code.isdigit():
+        raise TushareMigrationError("contract_error", "index_code 必须是六位数字")
+    if not isinstance(trade_date, str):
+        raise TushareMigrationError("contract_error", "trade_date 必须是 YYYY-MM-DD")
+    try:
+        date.fromisoformat(trade_date)
+    except ValueError as exc:
+        raise TushareMigrationError("contract_error", "trade_date 必须是 YYYY-MM-DD") from exc
+
+    pages = []
+    cursor = ""
+    visited: set[str] = set()
+    event_ids: set[str] = set()
+    while True:
+        if cursor in visited or len(pages) >= MAX_CAPTURE_PAGES:
+            raise TushareMigrationError("contract_error", "历史指数成分页链重复或超过上限")
+        visited.add(cursor)
+        request = IndexMembersAuditRequest(
+            capability_id="indexes.members",
+            provider="tushare",
+            provider_instance_id=instance.instance_id,
+            cursor=cursor,
+            index_code=index_code,
+            query_mode="history",
+            as_of_date=trade_date,
+            range_start=trade_date,
+            range_end=trade_date,
+            data_version="quotemux.indexes.members.v2",
+            source_version="tushare.index_weight.v1",
+        )
+        page = query_index_members(request)
+        if page.capability_id != "indexes.members" or page.provider != "tushare":
+            raise TushareMigrationError("contract_error", "历史指数成分页身份不匹配")
+        if page.data_version != "quotemux.indexes.members.v2" or page.source_version != AUDIT_CAPTURE_SOURCE_VERSION:
+            raise TushareMigrationError("contract_error", "历史指数成分页版本不匹配")
+        if page.source != "tushare_index_weight":
+            raise TushareMigrationError("contract_error", "历史指数成分来源不匹配")
+        if page.confirmed_empty:
+            if pages or page.records or page.next_cursor:
+                raise TushareMigrationError("contract_error", "空历史指数成分页与其他页面矛盾")
+        elif not page.records:
+            raise TushareMigrationError("contract_error", "历史指数成分页既无记录也未确认空结果")
+        for record in page.records:
+            if (
+                record.data.index_code != index_code
+                or record.data.as_of_date != trade_date
+                or record.source_event_id in event_ids
+                or canonical_json_sha256(record.raw_projection) != record.raw_hash
+            ):
+                raise TushareMigrationError("contract_error", "历史指数成分记录身份、日期、重复项或摘要不匹配")
+            event_ids.add(record.source_event_id)
+        pages.append(page)
+        if not page.next_cursor:
+            break
+        cursor = page.next_cursor
+
+    unsigned = {
+        "capability_id": AUDIT_CAPTURE_CAPABILITY_ID,
+        "provider": "tushare",
+        "provider_instance_id": instance.instance_id,
+        "index_code": index_code,
+        "trade_date": trade_date,
+        "data_version": AUDIT_CAPTURE_DATA_VERSION,
+        "source_version": AUDIT_CAPTURE_SOURCE_VERSION,
+        "pages": [page.model_dump(mode="json") for page in pages],
+        "page_count": len(pages),
+        "record_count": len(event_ids),
+    }
+    result = IndexMembersAuditCapture(
+        **unsigned,
+        receipt_sha256=canonical_json_sha256(unsigned),
+    )
+    return result.model_dump(mode="json")
+
+
 def _normalize_tushare_intraday_frame(
     frame: pd.DataFrame,
     code: str,
@@ -1592,6 +1697,37 @@ def _snapshot_number(value: object, field_name: str, code: str) -> float:
     return number
 
 
+def _snapshot_shares(value: object, code: str) -> int:
+    error = f"Tushare daily snapshot has invalid vol for {code}"
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+        raise RuntimeError(error)
+    try:
+        text = str(value)
+        if "_" in text:
+            raise RuntimeError(error)
+        lots = Decimal(text)
+    except (InvalidOperation, ValueError) as exc:
+        raise RuntimeError(error) from exc
+    if not lots.is_finite() or lots < 0:
+        raise RuntimeError(error)
+    if lots.is_zero():
+        return 0
+    # One share is 0.01 lots. The bigint share limit is below 1e17 lots.
+    if not -2 <= lots.adjusted() <= 16:
+        raise RuntimeError(error)
+    # Shift the decimal point without applying the ambient precision or
+    # rounding a fractional share into an integer.
+    sign, digits, exponent = lots.as_tuple()
+    shares = Decimal((sign, digits, exponent + 2))
+    if shares != shares.to_integral_value() or shares > 2**63 - 1:
+        raise RuntimeError(error)
+    count = int(shares)
+    # StockQuoteItem stores volume as a float, even for integer input.
+    if float(count) != count:
+        raise RuntimeError(error)
+    return count
+
+
 def _stock_daily_snapshot_items_from_frame(frame: pd.DataFrame, trade_date: str) -> list[StockQuoteItem]:
     if frame is None:
         return []
@@ -1634,11 +1770,10 @@ def _stock_daily_snapshot_items_from_frame(frame: pd.DataFrame, trade_date: str)
                 "pre_close",
                 "change",
                 "pct_chg",
-                "vol",
                 "amount",
             )
         }
-        if any(numbers[field_name] < 0 for field_name in ("open", "high", "low", "close", "pre_close", "vol", "amount")):
+        if any(numbers[field_name] < 0 for field_name in ("open", "high", "low", "close", "pre_close", "amount")):
             raise RuntimeError(f"Tushare daily snapshot has negative price or trade value for {code}")
         if numbers["low"] > numbers["high"]:
             raise RuntimeError(f"Tushare daily snapshot has low > high for {code}")
@@ -1656,7 +1791,7 @@ def _stock_daily_snapshot_items_from_frame(frame: pd.DataFrame, trade_date: str)
             change=numbers["change"],
             pct_chg=numbers["pct_chg"],
             # Tushare daily reports vol in lots and amount in thousand yuan.
-            volume=numbers["vol"] * 100,
+            volume=_snapshot_shares(row.get("vol"), code),
             amount=numbers["amount"] * 1000,
             adjust="none",
             # daily has neither suspension nor ST flags/names; never infer them.
@@ -1821,7 +1956,7 @@ def get_stock_daily_snapshot_full(trade_date: str, codes: list[str] | None = Non
             {"ts_code": f"{code}.{_ordinary_a_share_identity(code)[1]}", "trade_date": actual_trade_date.replace("-", ""), "_snapshot_complete": True}
             for code in sorted(cached_by_code)
         ])
-        cached_frame = pd.concat([cached_frame, cached_markers], ignore_index=True)
+        cached_frame = _snapshot_with_markers(cached_frame, cached_markers)
     if completed_codes >= target_codes:
         return [cached_by_code[code] for code in sorted(cached_by_code)]
     # The pre-v3 cache is a read-only mixed-market full snapshot.  It is useful
@@ -1846,7 +1981,7 @@ def get_stock_daily_snapshot_full(trade_date: str, codes: list[str] | None = Non
             "trade_date": actual_trade_date.replace("-", ""),
             "_snapshot_complete": True,
         }])
-        checkpoint = pd.concat([fetched_df, marker], ignore_index=True)
+        checkpoint = _snapshot_with_markers(fetched_df, marker)
         cached_frame = _merge_snapshot_checkpoint(cached_frame, checkpoint, target_codes, actual_trade_date)
         write_cache_frame(cache_path, cached_frame)
     items = [items_by_code[code] for code in sorted(items_by_code)]

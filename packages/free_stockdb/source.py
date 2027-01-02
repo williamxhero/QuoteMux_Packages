@@ -116,16 +116,32 @@ def _row_from_payload(payload: Any) -> dict[str, Any] | None:
     raise FreeStockdbError("free-stockdb exact-key response has an unexpected shape")
 
 
-def _query(code: str, trade_date: str, *, session: requests.Session | None = None) -> dict[str, Any] | None:
+def _query(
+    code: str,
+    trade_date: str,
+    *,
+    endpoint: tuple[str, int] | None = None,
+    session: requests.Session | None = None,
+) -> dict[str, Any] | None:
     return call_provider_api(
         "free_stockdb",
         "quotes.daily",
-        lambda: _query_http(code, trade_date, session=session),
+        lambda: (
+            _query_http(code, trade_date, session=session)
+            if endpoint is None
+            else _query_http(code, trade_date, endpoint=endpoint, session=session)
+        ),
     )
 
 
-def _query_http(code: str, trade_date: str, *, session: requests.Session | None = None) -> dict[str, Any] | None:
-    host, port = _endpoint()
+def _query_http(
+    code: str,
+    trade_date: str,
+    *,
+    endpoint: tuple[str, int] | None = None,
+    session: requests.Session | None = None,
+) -> dict[str, Any] | None:
+    host, port = endpoint or _endpoint()
     url = f"http://{host}:{port}/"
     response = (session or requests).get(
         url,
@@ -220,6 +236,25 @@ def get_stock_quotes(
     A missing exact key is an empty result for that code; transport/decoding
     failures remain errors so the runtime can distinguish them from a miss.
     """
+    return _get_stock_quotes(
+        codes, freq, trade_date, start_date, end_date, start_time, end_time, count, adjust,
+        endpoint=None,
+    )
+
+
+def _get_stock_quotes(
+    codes: list[str],
+    freq: str,
+    trade_date: str,
+    start_date: str,
+    end_date: str,
+    start_time: str,
+    end_time: str,
+    count: int | None,
+    adjust: str,
+    *,
+    endpoint: tuple[str, int] | None,
+) -> list[StockQuoteItem]:
     del start_time, end_time
     if freq != DAILY_FREQ:
         return []
@@ -230,10 +265,11 @@ def get_stock_quotes(
     if adjust not in {"", "none"}:
         raise FreeStockdbError("free-stockdb supports unadjusted daily quotes only")
     exact_date = _exact_date(trade_date, start_date, end_date)
+    selected_endpoint = endpoint or _endpoint()
     items: list[StockQuoteItem] = []
     for raw_code in codes:
         code = _normalise_code(raw_code)
-        row = _query(code, exact_date)
+        row = _query(code, exact_date, endpoint=selected_endpoint)
         if row is not None:
             items.append(_quote(code, exact_date, row, adjust))
     return items[:count] if count is not None else items
@@ -251,13 +287,24 @@ def get_stock_quotes_with_receipt(
     adjust: str,
 ) -> dict[str, Any]:
     """Read daily rows and return an auditable, non-authoritative receipt."""
-    rows = get_stock_quotes(
-        codes, freq, trade_date, start_date, end_date, start_time, end_time, count, adjust
+    endpoint = None
+    if codes and freq == DAILY_FREQ:
+        if count is not None and (isinstance(count, bool) or not isinstance(count, int) or count < 0):
+            raise FreeStockdbError("count must be a non-negative integer")
+        if adjust not in {"", "none"}:
+            raise FreeStockdbError("free-stockdb supports unadjusted daily quotes only")
+        _exact_date(trade_date, start_date, end_date)
+        for code in codes:
+            _normalise_code(code)
+        endpoint = _endpoint()
+    rows = _get_stock_quotes(
+        codes, freq, trade_date, start_date, end_date, start_time, end_time, count, adjust,
+        endpoint=endpoint,
     )
     exact_date = (
         _exact_date(trade_date, start_date, end_date) if freq == DAILY_FREQ and codes else ""
     )
-    host, port = _endpoint() if codes and freq == DAILY_FREQ else ("", "")
+    host, port = endpoint or ("", "")
     return {
         "rows": rows,
         "receipt": {
@@ -277,6 +324,7 @@ def get_stock_quotes_with_receipt(
                 "count": count,
                 "adjust": adjust,
             },
+            "requested_codes": list(codes),
             "row_count": len(rows),
             "manifest_status": "unavailable",
             "formal_admission": False,

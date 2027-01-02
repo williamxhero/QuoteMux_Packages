@@ -44,6 +44,7 @@
       "support_level": "native",
       "handler_name": "get_stock_quotes",
       "mergeable": true,
+      "min_timeout_seconds": 30,
       "notes": ""
     }
   ],

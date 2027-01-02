@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
 import math
+from typing import Literal
 
 import pandas as pd
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from platform_models.migration_contracts import (
     IndexMemberAuditData,
@@ -23,9 +25,108 @@ from .helpers import constituent_code
 
 
 SOURCE = "tushare_index_weight"
+AUDIT_CAPTURE_CAPABILITY_ID = "indexes.members.audit_capture"
+AUDIT_CAPTURE_DATA_VERSION = "quotemux.indexes.members.audit_capture.v1"
+AUDIT_CAPTURE_SOURCE_VERSION = "tushare.index_weight.v1"
 PAGE_SIZE = 500
+MAX_CAPTURE_PAGES = 200
 MAX_RECORDS = 100_000
 REQUIRED_COLUMNS = {"index_code", "con_code", "trade_date", "weight"}
+
+
+class IndexMembersAuditCapture(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    capability_id: Literal["indexes.members.audit_capture"]
+    provider: Literal["tushare"]
+    provider_instance_id: str = Field(min_length=1)
+    index_code: str = Field(min_length=6, max_length=6)
+    trade_date: str
+    data_version: Literal["quotemux.indexes.members.audit_capture.v1"]
+    source_version: Literal["tushare.index_weight.v1"]
+    pages: tuple[MigrationPage[IndexMemberAuditData], ...]
+    page_count: int = Field(ge=1, le=MAX_CAPTURE_PAGES)
+    record_count: int = Field(ge=0, le=MAX_RECORDS)
+    receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("index_code")
+    @classmethod
+    def _validate_index_code(cls, value: str) -> str:
+        if not value.isdigit():
+            raise ValueError("index_code 必须为六位数字")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_snapshot(self) -> IndexMembersAuditCapture:
+        try:
+            date.fromisoformat(self.trade_date)
+        except ValueError as exc:
+            raise ValueError("trade_date 必须是 YYYY-MM-DD") from exc
+        if self.page_count != len(self.pages):
+            raise ValueError("page_count 与审计页数量不匹配")
+        records = [record for page in self.pages for record in page.records]
+        if self.record_count != len(records):
+            raise ValueError("record_count 与审计记录数量不匹配")
+        if len({record.source_event_id for record in records}) != len(records):
+            raise ValueError("审计快照含重复成员事件")
+        cursor = ""
+        for page_number, page in enumerate(self.pages):
+            if (
+                page.capability_id != "indexes.members"
+                or page.data_version != "quotemux.indexes.members.v2"
+                or page.provider != self.provider
+                or page.source != SOURCE
+                or page.source_version != self.source_version
+            ):
+                raise ValueError("审计页来源或版本与 capture 不匹配")
+            if page.confirmed_empty:
+                if len(self.pages) != 1 or page.records or page.next_cursor:
+                    raise ValueError("空审计页与其他页面矛盾")
+            elif not page.records:
+                raise ValueError("非空审计快照包含未确认空结果页")
+            for record in page.records:
+                raw_index = member_index_code(str(record.raw_projection.get("index_code", "")))
+                raw_code = constituent_code(pd.Series(record.raw_projection))
+                raw_date = _date_text(record.raw_projection.get("trade_date", ""))
+                try:
+                    raw_weight = Decimal(str(record.raw_projection.get("weight", "")))
+                except (InvalidOperation, ValueError) as exc:
+                    raise ValueError("审计成员原始 weight 非法") from exc
+                if (
+                    record.data.index_code != self.index_code
+                    or record.data.as_of_date != self.trade_date
+                    or raw_index != record.data.index_code
+                    or raw_code != record.data.code
+                    or raw_date != record.data.as_of_date
+                    or not raw_weight.is_finite()
+                    or raw_weight != record.data.weight
+                    or record.source_event_id
+                    != f"{record.data.index_code}:{record.data.as_of_date}:{record.data.code}"
+                    or canonical_json_sha256(record.raw_projection) != record.raw_hash
+                ):
+                    raise ValueError("审计成员身份、日期或原始摘要不匹配")
+            if page.next_cursor and page_number == len(self.pages) - 1:
+                raise ValueError("审计页链未完成")
+            if not page.next_cursor and page_number < len(self.pages) - 1:
+                raise ValueError("审计页链提前结束")
+            cursor = page.next_cursor
+        if not cursor and not self.pages:
+            raise ValueError("审计快照缺少页面")
+        expected_receipt = canonical_json_sha256({
+            "capability_id": self.capability_id,
+            "provider": self.provider,
+            "provider_instance_id": self.provider_instance_id,
+            "index_code": self.index_code,
+            "trade_date": self.trade_date,
+            "data_version": self.data_version,
+            "source_version": self.source_version,
+            "pages": [page.model_dump(mode="json") for page in self.pages],
+            "page_count": self.page_count,
+            "record_count": self.record_count,
+        })
+        if expected_receipt != self.receipt_sha256:
+            raise ValueError("审计快照 receipt hash 不匹配")
+        return self
 
 
 def query_index_members(

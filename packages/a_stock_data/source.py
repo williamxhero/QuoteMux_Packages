@@ -283,6 +283,12 @@ def _read_quotes(
             url, content = _cached_package(ymd)
         except ValueError as exc:
             if not requested_date and "non-trading day or not published" in str(exc):
+                if archives is not None:
+                    archives.append({
+                        "trade_date": day,
+                        "status": "missing",
+                        "reason": "non-trading day or not published",
+                    })
                 continue
             raise
         try:
@@ -321,7 +327,8 @@ def get_stock_quotes_with_receipt(
         "receipt": {
             "provider": "a_stock_data",
             "source": "tdx.daily.zip",
-            "requested_codes": [normalize_stock_code(code) for code in codes],
+            "requested_codes": list(codes),
+            "normalized_codes": [normalize_stock_code(code) for code in codes],
             "query": {
                 "freq": freq,
                 "trade_date": trade_date,
