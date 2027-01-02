@@ -352,10 +352,14 @@ def _capture(exchanges: tuple[str, ...], limits: CaptureLimits, output_dir: Path
         raise error from exc
 
 
-def _collect_partitions(attempt: _PageSource, exchanges: tuple[str, ...]) -> list[_CapturedPartition]:
-    definitions = [_Partition(exchange, status, board)
+def _partition_definitions(exchanges: tuple[str, ...]) -> list[_Partition]:
+    return [_Partition(exchange, status, board)
                    for exchange in exchanges for status in ("L", "P", "D")
                    for board in (("1", "8") if exchange == "SHSE" else ("",))]
+
+
+def _collect_partitions(attempt: _PageSource, exchanges: tuple[str, ...]) -> list[_CapturedPartition]:
+    definitions = _partition_definitions(exchanges)
     captured = [_capture_partition(attempt, definition) for definition in definitions]
     # Recheck each first page after all partitions have been observed.
     for current in captured:

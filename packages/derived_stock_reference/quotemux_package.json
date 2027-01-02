@@ -1,0 +1,16 @@
+{
+  "package_id": "derived_stock_reference",
+  "version": "0.1.0",
+  "source_name": "derived_stock_reference",
+  "display_name": "Bounded SHSE retained-history source",
+  "description": "Explicit SHSE A_SHARE L/P/D source preparation and replay from original official evidence and normalized historical input. Parent authentication and production admission belong to the host.",
+  "capabilities": [],
+  "capability_tags": ["stocks", "derived", "lifecycle", "SHSE"],
+  "config_schema": [],
+  "secret_fields": [],
+  "supports_multi_instance": false,
+  "handler_targets": {
+    "prepare_stock_authority": "quotemux_packages.derived_stock_reference:prepare_stock_authority",
+    "replay_stock_authority": "quotemux_packages.derived_stock_reference:replay_stock_authority"
+  }
+}

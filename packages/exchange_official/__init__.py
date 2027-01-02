@@ -17,3 +17,7 @@ __all__ = ["CaptureLimits", "ExchangeAuthorityCapture", "ExchangeCaptureError", 
            "capture_stock_catalog_authority",
            "replay_stock_authority", "StockCatalogAuthorityReplayRequest",
            "replay_stock_catalog_authority"]
+
+from quotemux_packages.exchange_official.validation import validate_authority_capture
+
+__all__.append("validate_authority_capture")
