@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from .._request_evidence import write_failure_manifest
+
 from platform_models import FutureBar1mItem
 from quotemux.infra.provider_runtime.core import call_provider_api
 from quotemux_packages.shinny_edb.actual_contract_capture import (
@@ -15,6 +17,7 @@ from quotemux_packages.shinny_edb.actual_contract_capture import (
     ShinnyEdbCaptureError,
     ShinnyEdbCaptureValidationError,
     ShinnyEdbHistoryUnavailableError,
+    EVIDENCE_ROOT_ENV,
     capture_future_actual_contract_1m,
 )
 
@@ -30,19 +33,22 @@ def _timeout_seconds() -> float:
 
 
 def _fetch_csv(symbol: str, start_time: str, end_time: str) -> str:
+    params = {"period": 60, "symbol": symbol, "start_time": start_time, "end_time": end_time}
+
     def _invoke() -> str:
-        response = requests.get(
-            EDB_KLINE_URL,
-            params={
-                "period": 60,
-                "symbol": symbol,
-                "start_time": start_time,
-                "end_time": end_time,
-            },
-            timeout=_timeout_seconds(),
-        )
-        response.raise_for_status()
-        return response.text
+        response = None
+        try:
+            response = requests.get(EDB_KLINE_URL, params=params, timeout=_timeout_seconds())
+            response.raise_for_status()
+            return response.text
+        except Exception as exc:
+            write_failure_manifest(EVIDENCE_ROOT_ENV, {
+                "provider": "shinny_edb", "symbol": symbol,
+                "start_time": start_time, "end_time": end_time,
+                "http_status": getattr(response, "status_code", None),
+                "error_type": type(exc).__name__,
+            })
+            raise
 
     return str(call_provider_api("shinny_edb", "md.kline", _invoke))
 

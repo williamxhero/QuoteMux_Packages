@@ -12,3 +12,5 @@ The response is decoded as MessagePack. The default endpoint is
 The provider does not import free-stockdb's native `.so`/SDK and does not
 perform range or latest-date queries. Volume and amount retain the source units
 (shares and yuan).
+
+Set `FREE_STOCKDB_EVIDENCE_ROOT` to record a diagnostic manifest for a failed or empty request. It identifies the stock and date. Failure records include the exception class. Response bodies, headers and exception messages stay out of the manifest.

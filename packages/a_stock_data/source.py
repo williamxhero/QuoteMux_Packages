@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterator
 import zlib
 
 from platform_models import StockQuoteItem
+from .._request_evidence import write_failure_manifest
 from quotemux.stock_scope import stock_in_scope
 
 TDX_PACKAGE_URL = "https://www.tdx.com.cn/products/data/data/g4day/{ymd}.zip"
@@ -146,7 +147,7 @@ def _parse_package(
     return rows
 
 
-def _fetch_package(ymd: str, http_get: Callable[[str], tuple[int, bytes]] | None = None) -> tuple[str, bytes]:
+def _download_package(ymd: str, http_get: Callable[[str], tuple[int, bytes]] | None = None) -> tuple[str, bytes]:
     url = TDX_PACKAGE_URL.format(ymd=ymd)
     try:
         status, content = http_get(url) if http_get else _urllib_get(url)
@@ -161,6 +162,29 @@ def _fetch_package(ymd: str, http_get: Callable[[str], tuple[int, bytes]] | None
     if not content.startswith(b"PK"):
         raise RuntimeError("TDX response is not a ZIP archive")
     return url, content
+
+
+def _tdx_failure_class(error: Exception) -> str:
+    if isinstance(error, ValueError) and "non-trading day" in str(error):
+        return "http_404_non_trading_day_or_unpublished"
+    if isinstance(error, RuntimeError) and "HTTP" in str(error):
+        return "http_error"
+    if isinstance(error, RuntimeError) and "ZIP archive" in str(error):
+        return "invalid_zip"
+    if isinstance(error, urllib.error.URLError):
+        return "transport_error"
+    return "provider_error"
+
+
+def _fetch_package(ymd: str, http_get: Callable[[str], tuple[int, bytes]] | None = None) -> tuple[str, bytes]:
+    try:
+        return _download_package(ymd, http_get)
+    except Exception as exc:
+        write_failure_manifest("A_STOCK_DATA_EVIDENCE_ROOT", {
+            "provider": "a_stock_data", "date": ymd,
+            "failure_class": _tdx_failure_class(exc), "error_type": type(exc).__name__,
+        })
+        raise
 
 
 @lru_cache(maxsize=64)

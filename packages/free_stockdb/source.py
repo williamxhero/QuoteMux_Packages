@@ -9,6 +9,7 @@ import msgpack
 import requests
 
 from platform_models import StockQuoteItem
+from .._request_evidence import write_failure_manifest
 from quotemux.infra.provider_config import get_provider_config_value
 from quotemux.infra.provider_runtime.core import call_provider_api
 from quotemux.stock_scope import scoped_stock_code
@@ -143,12 +144,35 @@ def _query_http(
 ) -> dict[str, Any] | None:
     host, port = endpoint or _endpoint()
     url = f"http://{host}:{port}/"
-    response = (session or requests).get(
-        url,
-        params={"cmd": "get", "t": f"日k:{code}:{trade_date}"},
-        timeout=10,
-    )
-    return _row_from_payload(_decode_response(response))
+    evidence = {"provider": "free_stockdb", "code": code, "trade_date": trade_date}
+    try:
+        response = (session or requests).get(
+            url, params={"cmd": "get", "t": f"日k:{code}:{trade_date}"}, timeout=10,
+        )
+        row = _row_from_payload(_decode_response(response))
+    except Exception as exc:
+        write_failure_manifest("FREE_STOCKDB_EVIDENCE_ROOT", {
+            **evidence, "failure_class": _failure_class(exc), "error_type": type(exc).__name__,
+        })
+        raise
+    if row is None:
+        write_failure_manifest("FREE_STOCKDB_EVIDENCE_ROOT", {**evidence, "outcome": "empty"})
+    return row
+
+
+def _failure_class(error: Exception) -> str:
+    if isinstance(error, requests.HTTPError):
+        return "http_error"
+    if isinstance(error, requests.RequestException):
+        return "transport_error"
+    if isinstance(error, FreeStockdbError):
+        message = str(error)
+        if "not valid MessagePack" in message:
+            return "invalid_msgpack"
+        if "unexpected shape" in message:
+            return "unexpected_payload_shape"
+        return "protocol_error"
+    return "provider_error"
 
 
 def _quote(code: str, trade_date: str, row: dict[str, Any], adjust: str) -> StockQuoteItem:
